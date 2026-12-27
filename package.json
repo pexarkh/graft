@@ -43,7 +43,8 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json && tsc -p viewer/tsconfig.json && node scripts/build-viewer.mjs",
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "npm run clean && tsc -p tsconfig.json && node scripts/copy-queries.mjs",
     "dev": "tsc -p tsconfig.json --watch",
     "cli": "tsx src/cli.ts",
     "test": "node scripts/run-tests.mjs",
@@ -74,10 +75,7 @@
     "web-tree-sitter": "^0.26.13"
   },
   "devDependencies": {
-    "@types/d3-force": "^3.0.10",
     "@types/node": "^26.1.0",
-    "d3-force": "^3.0.0",
-    "esbuild": "^0.28.1",
     "node-gyp": "^12.4.0",
     "tsx": "^4.22.4",
     "typescript": "^6.0.3"

@@ -33,8 +33,7 @@ import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { sumSavingsFooters } from '../context/savings.js';
 import { dollarsSaved, formatDollars } from '../context/price.js';
-import { readSession, writeSession, sessionDir, listSessionIds, type SessionState } from './state.js';
-import type { AgentHost } from '../telemetry/contract.js';
+import { readSession, writeSession, sessionDir, listSessionIds, type AgentHost, type SessionState } from './state.js';
 import { GRAFT_MCP_TOOL_NAMES } from '../mcp/tool-names.js';
 
 export type ToolKind = 'graft' | 'source';

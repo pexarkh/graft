@@ -132,7 +132,7 @@ function stripSection(path: string, apply: boolean, markers: Markers[] = ALL_MAR
   if (!existsSync(path)) return 'absent';
   const text = readFileSync(path, 'utf8');
   // Every region graft may own, not just the instruction block. A file can hold
-  // both the instructions and a brain's rules, and leaving one behind would
+  // both the instructions and the old Trail rules, and leaving one behind would
   // strand rules in a repo the user has uninstalled graft from.
   if (!markers.some((m) => text.includes(m.start))) return 'absent';
   const eol = text.includes('\r\n') ? '\r\n' : '\n';

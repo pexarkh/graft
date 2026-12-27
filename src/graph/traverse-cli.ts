@@ -12,7 +12,7 @@
  * tool (`src/mcp/tools.ts`), so both surfaces render identical reports.
  */
 import { resolve } from "node:path";
-import { fileReader, referenceLine, wordRe } from "../blast/evidence.js";
+import { fileReader, referenceLine, wordRe } from "./source-lines.js";
 import { contextDirFor } from "../context/node-file.js";
 import { withSavings, savingsFor, type Savings } from "../context/savings.js";
 import { loadGraphCached } from "./load.js";

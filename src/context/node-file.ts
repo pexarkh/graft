@@ -122,10 +122,6 @@ export function contextDirFor(root: string, override?: string): string {
  */
 const GRAPH_CACHE_NOTE = "graft's local graph cache — regenerable, not committed (run `graft build`).";
 
-/** Why `.graft/` is ignored, which is a different reason: not that it is cheap
- *  to regenerate, but that it holds a token. */
-export const LINK_NOTE = "graft's brain link — holds a read token, never commit it.";
-
 export function ensureGitignored(root: string, contextDir: string, note = GRAPH_CACHE_NOTE): void {
   if (envTruthy("GRAFT_NO_GITIGNORE")) return;
   const rel = relPosix(root, contextDir);

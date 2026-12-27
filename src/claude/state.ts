@@ -7,7 +7,8 @@
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { cacheDir, readJson, writeJsonAtomic } from '../util/state.js';
-import type { AgentHost } from '../telemetry/contract.js';
+
+export type AgentHost = 'claude-code' | 'cursor' | 'mcp' | 'cli';
 
 export {
   LOCK_STALE_MS,
