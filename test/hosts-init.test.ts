@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 // form so these expectations are the same on every machine.
 process.env.GRAFT_MCP_NPX = '1';
 import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } from 'node:fs';
-import { join, sep } from 'node:path';
+import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { runHostsInit } from '../src/hosts/init.js';
 import { toPosixPath } from '../src/util/paths.js';
@@ -129,36 +129,17 @@ test('CLI: --no-mcp writes the rule file but no MCP config', () => {
   assert.ok(!existsSync(join(repo, '.cursor', 'mcp.json')));
 });
 
-test('runHostsInit installs hooks for the agents id when the CLI home exists', () => {
-  const home = fresh(); const repo = fresh();
-  mkdirSync(join(home, '.codex'), { recursive: true });
-  const r = runHostsInit(repo, { home, agents: ['agents'] });
-  assert.equal(r.hooks.length, 2);
-  assert.ok(existsSync(join(home, '.codex', 'hooks', 'graft', 'graft-hooks.cjs')));
-});
-
-test('hooks: false skips hook installation', () => {
-  const home = fresh(); const repo = fresh();
-  mkdirSync(join(home, '.codex'), { recursive: true });
-  const r = runHostsInit(repo, { home, agents: ['agents'], hooks: false });
-  assert.deepEqual(r.hooks, []);
-  assert.ok(!existsSync(join(home, '.codex', 'hooks.json')));
-});
-
-test('global: false keeps the instruction file but skips every ~ write', () => {
+test('agents writes AGENTS.md and the repo-local opencode config, and nothing in the home directory', () => {
   const home = fresh(); const repo = fresh();
   mkdirSync(join(home, '.codex'), { recursive: true });
   mkdirSync(join(home, '.config', 'opencode'), { recursive: true });
-  const r = runHostsInit(repo, { home, agents: ['agents'], global: false });
+  const r = runHostsInit(repo, { home, agents: ['agents'] });
 
   assert.deepEqual(r.written.map((w) => w.id), ['agents']);
   assert.ok(existsSync(join(repo, 'AGENTS.md')));
-  assert.deepEqual(r.hooks, []);
-  assert.ok(!existsSync(join(home, '.codex', 'hooks.json')));
-  assert.ok(!existsSync(join(home, '.codex', 'config.toml')));
-  // The repo-local opencode MCP config is not a global write, so it survives.
   assert.deepEqual(r.mcp.map((m) => m.id), ['opencode']);
   assert.ok(existsSync(join(repo, 'opencode.json')));
+  assert.deepEqual(readdirSync(join(home, '.codex')), []);
 });
 
 // --- CLI: choosing what gets written ------------------------------------
@@ -188,7 +169,7 @@ test('CLI: no flags and no TTY writes nothing and names the detected agents', ()
   assert.deepEqual(readdirSync(repo), []);
 });
 
-test('CLI: --dry-run prints the plan, both sections, and writes nothing', () => {
+test('CLI: --dry-run prints the plan and writes nothing', () => {
   const home = fresh(); const repo = fresh();
   mkdirSync(join(home, '.codex'), { recursive: true });
   const out = cliStderr(repo, home, ['--dry-run']);
@@ -197,8 +178,7 @@ test('CLI: --dry-run prints the plan, both sections, and writes nothing', () => 
   // The plan prints display paths, which keep the platform separator.
   assert.ok(out.includes(join('.claude', 'settings.json')), out);
   assert.match(out, /AGENTS\.md/);
-  assert.match(out, /affects ALL repos:/);
-  assert.ok(out.includes(`~${sep}${join('.codex', 'hooks.json')}`), out);
+  assert.doesNotMatch(out, /affects ALL repos:/);
   assert.match(out, /nothing was written/);
 
   assert.deepEqual(readdirSync(repo), []);
@@ -215,15 +195,6 @@ test('CLI: --yes wires every detected agent (the pre-0.8 default)', () => {
   assert.ok(!existsSync(join(repo, 'GEMINI.md')));
 });
 
-test('CLI: --no-global writes AGENTS.md but leaves ~/.codex alone', () => {
-  const home = fresh(); const repo = fresh();
-  mkdirSync(join(home, '.codex'), { recursive: true });
-  const out = cliStderr(repo, home, ['--agents', 'agents', '--no-global', '--verbose']);
-  assert.ok(existsSync(join(repo, 'AGENTS.md')));
-  assert.deepEqual(readdirSync(join(home, '.codex')), []);
-  assert.match(out, /skipped out-of-repo writes/);
-});
-
 test('CLI: the graph build is attempted even when claude is not selected', () => {
   const home = fresh(); const repo = fresh();
   mkdirSync(join(home, '.cursor'));
@@ -231,15 +202,6 @@ test('CLI: the graph build is attempted even when claude is not selected', () =>
   // cursor wired .cursor/ and never built the graph its rule file points at.
   const out = cliStderr(repo, home, ['--agents', 'cursor']);
   assert.match(out, /(built the graph|graph built|skipped graph build|skipped the graph build)/);
-});
-
-test('CLI: --no-global stays quiet when the selection has nothing out-of-repo', () => {
-  const home = fresh(); const repo = fresh();
-  mkdirSync(join(home, '.codex'), { recursive: true });
-  // cursor writes only inside the repo, so there is nothing for --no-global to skip.
-  const out = cliStderr(repo, home, ['--agents', 'cursor', '--no-global']);
-  assert.ok(existsSync(join(repo, '.cursor', 'rules', 'graft.mdc')));
-  assert.doesNotMatch(out, /skipped out-of-repo writes/);
 });
 
 test('CLI: --dry-run respects an explicit --agents list', () => {

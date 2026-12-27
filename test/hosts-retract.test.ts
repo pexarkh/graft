@@ -206,8 +206,11 @@ test('planRetract is pure — it reports without touching anything', () => {
 
 test('a full init is fully retractable, and retraction is idempotent', () => {
   const d = fresh();
-  runInit(d, { build: false, home: fresh() });
-  runHostsInit(d, { agents: ['cursor', 'agents'], home: d, global: false });
+  runInit(d, { build: false });
+  runHostsInit(d, { agents: ['cursor', 'agents'], home: d });
+  // Older versions also wrote these; init no longer does, uninstall still removes them.
+  write(d, join('.claude', 'helpers', 'graft-statusline.cjs'), 'shim\n');
+  write(d, join('.claude', 'helpers', 'graft-hooks.cjs'), 'shim\n');
 
   const first = changed(runRetract(d, { apply: true, global: false }));
   assert.ok(first.length > 0, 'init left something to retract');
@@ -296,7 +299,7 @@ test('a stale [mcp_servers.graft] is replaced, not skipped', () => {
 });
 
 test('a renamed allowlist entry is dropped; the user\'s own rules stay', () => {
-  const { merged } = mergeGraftSettings({
+  const merged = mergeGraftSettings({
     permissions: { allow: ['Bash(graft-dev:*)', 'Bash(ls:*)', 'Bash(graft-mytool:*)'] },
   });
   const allow: string[] = merged.permissions.allow;
@@ -305,18 +308,9 @@ test('a renamed allowlist entry is dropped; the user\'s own rules stay', () => {
   assert.equal(allow.filter((a) => a === 'Bash(graft-dev:*)').length, 1, 'no duplicate of graft\'s own entry');
 });
 
-test('a superseded footer regex is replaced rather than stacked', () => {
-  const { merged } = mergeGraftSettings({
-    footerLinksRegexes: ['graft/OLD-PATTERN\\.md', 'docs/.*'],
-  });
-  assert.ok(!merged.footerLinksRegexes.includes('graft/OLD-PATTERN\\.md'), 'old graft pattern gone');
-  assert.ok(merged.footerLinksRegexes.includes('docs/.*'), 'user pattern kept');
-  assert.equal(merged.footerLinksRegexes.filter((r: string) => r.startsWith('graft/')).length, 1);
-});
-
 test('mergeGraftSettings stays idempotent over repeated runs', () => {
-  const once = mergeGraftSettings({}).merged;
-  const twice = mergeGraftSettings(structuredClone(once)).merged;
+  const once = mergeGraftSettings({});
+  const twice = mergeGraftSettings(structuredClone(once));
   assert.deepEqual(twice, once, 'a re-init must not grow the file');
 });
 

@@ -1,16 +1,16 @@
 /**
- * First-class Google Antigravity host (#62): AGENTS.md instructions, MCP registration
- * in Antigravity's OWN config path (not Gemini CLI's), and the shared skill. Detection
+ * Google Antigravity host (#62): AGENTS.md instructions, and no writes to the home
+ * directory, where older versions put its MCP entry and skill. Detection
  * keys off Antigravity-specific markers so a plain Gemini-CLI user isn't dragged in.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { detectHosts } from '../src/hosts/registry.js';
 import { mcpTargets } from '../src/hosts/mcp-config.js';
-import { installAntigravitySkill, antigravitySkillTargets } from '../src/hosts/antigravity.js';
+import { antigravitySkillTargets } from '../src/hosts/legacy.js';
 import { runHostsInit } from '../src/hosts/init.js';
 
 function fresh(): string { return mkdtempSync(join(tmpdir(), 'graft-agy-')); }
@@ -30,38 +30,21 @@ test("Antigravity detects on its own markers, not bare ~/.gemini", () => {
   assert.ok(bare.includes('gemini') && !bare.includes('antigravity'), 'bare ~/.gemini is gemini only');
 });
 
-test("Antigravity MCP registers in ~/.gemini/config/mcp_config.json (global, mcpServers)", () => {
+test("the old user-level Antigravity files stay listed, so uninstall can find them", () => {
   const home = fresh();
   const [t] = mcpTargets('/repo', ['antigravity'], { home });
-  assert.ok(t, 'a target exists');
   assert.equal(t.path, join(home, '.gemini', 'config', 'mcp_config.json'));
-  assert.equal(t.scope, 'global', 'applies to every workspace');
-  assert.equal(t.format, 'json');
-  assert.equal(t.topKey, 'mcpServers');
+  assert.equal(t.scope, 'global');
+  assert.equal(antigravitySkillTargets(home)[0].path, join(home, '.gemini', 'skills', 'graft', 'SKILL.md'));
 });
 
-test("Antigravity skill lands in ~/.gemini/skills/graft/SKILL.md, idempotently", () => {
-  const home = fresh();
-  const [target] = antigravitySkillTargets(home);
-  assert.equal(target.path, join(home, '.gemini', 'skills', 'graft', 'SKILL.md'));
-
-  const first = installAntigravitySkill(home);
-  assert.equal(first[0].action, 'created');
-  assert.ok(existsSync(target.path) && readFileSync(target.path, 'utf8').includes('graft ask'));
-  const second = installAntigravitySkill(home);
-  assert.equal(second[0].action, 'unchanged', 're-run is a no-op');
-});
-
-test("runHostsInit --agents antigravity writes AGENTS.md + MCP + skill", () => {
+test("init --agents antigravity writes AGENTS.md and nothing in the home directory", () => {
   const home = fresh(), repo = fresh();
   mkdirSync(join(home, '.gemini', 'config'), { recursive: true });
   const r = runHostsInit(repo, { agents: ['antigravity'], home });
   assert.deepEqual(r.written.map((w) => w.id), ['antigravity']);
   assert.ok(readFileSync(join(repo, 'AGENTS.md'), 'utf8').includes('graft ask'), 'AGENTS.md written');
-  assert.ok(r.mcp.some((w) => w.path.endsWith(join('.gemini', 'config', 'mcp_config.json'))), 'MCP registered');
-  assert.ok(r.hooks.some((w) => w.path.endsWith(join('skills', 'graft', 'SKILL.md'))), 'skill placed');
-  // --no-global suppresses the two global writes (MCP + skill), keeps AGENTS.md
-  const noGlobal = runHostsInit(fresh(), { agents: ['antigravity'], home: fresh(), global: false });
-  assert.equal(noGlobal.mcp.length, 0, 'no MCP write under --no-global');
-  assert.equal(noGlobal.hooks.length, 0, 'no skill write under --no-global');
+  assert.deepEqual(r.mcp, []);
+  assert.deepEqual(readdirSync(join(home, '.gemini', 'config')), []);
+  assert.deepEqual(readdirSync(join(home, '.gemini')), ['config']);
 });

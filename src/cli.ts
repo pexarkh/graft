@@ -15,10 +15,9 @@ import type { ProviderKind } from "./ai/llm/factory.js";
 import { formatCheckReport } from "./context/check.js";
 import { formatGraphCheckReport } from "./graph/check.js";
 import { buildGraphIfMissing, runInit } from "./claude/init.js";
-import { statuslineWanted } from "./claude/settings-merge.js";
 import { runHostsInit } from "./hosts/init.js";
 import { hostIds } from "./hosts/registry.js";
-import { parseBrainArg, connectBrain, pullBrain, brainStatus } from "./brain/connect.js";
+import { parseBrainArg, connectBrain, brainStatus } from "./brain/connect.js";
 import { rulesForPointers } from "./brain/attach.js";
 import { clearLink, type BrainLink } from "./brain/link.js";
 import {
@@ -32,6 +31,7 @@ import {
   repoSlugFromGit,
   sameRepo,
   uploadCaps,
+  wiredHostIds,
 } from "./brain/push.js";
 import { apiBaseUrl, clearPendingSignup, readLink, readPendingSignup, writeLink, writePendingSignup } from "./brain/link.js";
 import { withLegacyNames } from "./legacy-args.js";
@@ -80,58 +80,14 @@ import { planRetract, runRetract, changed, type Retraction } from "./hosts/retra
 import { compactWrites, formatNonInteractiveHelp, formatPlan, runPicker } from "./cli-picker.js";
 import { buildGraphWithProgress } from "./claude/build-progress.js";
 import { homedir } from "node:os";
-import { formatUpgradeReport, formatVersionReport, getNpmViewVersion, readCurrentVersion, runUpgrade } from "./cli-meta.js";
+import { readCurrentVersion } from "./cli-meta.js";
 import { patchBuildConfig, type BuildConfig } from "./util/state.js";
 import { normalizePathPrefix } from "./util/paths.js";
-import { latestSession, formatSessionStats, sessionInputRate } from "./claude/session-metrics.js";
-import { setInputRate } from "./context/savings.js";
-import { formatUpdateNudge, maybeRefreshInBackground, readStamp, readUpdateCache, refreshUpdateCache, wiredHostIds, writeStamp } from "./upkeep.js";
-import {
-  errorCode,
-  filesBucket,
-  durationBucket,
-  formatDebug,
-  formatStatus,
-  firstRunNotice,
-  isTrackedCommand,
-  langsValue,
-  offReason,
-  maybeFlushInBackground,
-  patchState,
-  runFlush,
-  track,
-  trackFirstRunIfNew,
-} from "./telemetry/index.js";
+import { latestSession, formatSessionStats } from "./claude/session-metrics.js";
+import { durationBucket, errorCode, filesBucket, langsValue, offReason, patchState, track } from "./telemetry/index.js";
 
 const program = new Command();
 const currentVersion = readCurrentVersion(import.meta.url);
-
-/**
- * What the `query` telemetry event will say, filled in by the command as it runs
- * and emitted once from the `postAction` hook below.
- *
- * A module-level slot rather than a threaded parameter because the repo root is
- * resolved deep inside each action (`queryRoot`) while the event is emitted
- * centrally — and because a command that calls `process.exit` should simply
- * report nothing, which falls out of never emitting until postAction.
- */
-let queryNote: { repo?: string; hit?: "yes" | "no" } = {};
-
-/** Record the repo a query ran against, and pass it straight through so call
- *  sites stay one line. */
-function noteQuery(dir: string): string {
-  queryNote.repo = dir;
-  // Every retrieval command funnels through here, which makes it the one place
-  // that can price this session's tokens before a formatter needs the number.
-  setInputRate(sessionInputRate(dir));
-  return dir;
-}
-
-/** Whether a query found anything. Only the commands that have a result count in
- *  hand call this; the property is simply absent for the others. */
-function noteHit(found: boolean): void {
-  queryNote.hit = found ? "yes" : "no";
-}
 
 program
   .name("graft")
@@ -241,119 +197,11 @@ function parseTabs(raw: string | undefined): VizTab[] | undefined {
   return want as VizTab[];
 }
 
-/**
- * Commands that own the upgrade story themselves (`version`, `upgrade`) or must
- * not editorialize on stderr at startup (`mcp` runs its own upkeep at boot, and
- * `_update-check` IS the fetch).
- */
-const UPKEEP_SKIP = new Set(["version", "upgrade", "_update-check", "_brain-refresh", "mcp"]);
-
-/**
- * Every other command: top up the cached registry answer in the background and,
- * if a newer graft is out, say so once on stderr. This is what makes the CLI the
- * cache filler for the hooks, which are not allowed to touch the network.
- */
-program.hook("preAction", (_parent, action) => {
-  if (UPKEEP_SKIP.has(action.name())) return;
-  maybeRefreshInBackground();
-  const nudge = formatUpdateNudge(currentVersion, readUpdateCache()?.latest);
-  if (nudge) console.error(nudge);
-  // Telemetry, in the order a user should experience it: disclose first, then
-  // record, then (at most once a day, detached) send. Every step is a no-op in a
-  // fork, in CI, under DO_NOT_TRACK, or after `graft telemetry disable`.
-  const notice = firstRunNotice();
-  if (notice) console.error(notice);
-  trackFirstRunIfNew();
-  maybeFlushInBackground();
-});
-
-/**
- * The `query` event, emitted after the command rather than before it, so it can
- * carry what the query actually did. A command that exits early via
- * `process.exit` never reaches here and is simply not counted — under-reporting
- * is the right failure mode for a metric.
- */
-program.hook("postAction", (_parent, action) => {
-  const name = action.name();
-  if (!isTrackedCommand(name)) return;
-  track("query", { command: name, surface: "cli", hit: queryNote.hit }, { repo: queryNote.repo });
-});
-
-// Hidden from --help: only ever spawned detached by maybeRefreshInBackground.
-program
-  .command("_brain-refresh", { hidden: true })
-  .description("internal: re-pull the attached brain's rules and rewrite the agent files")
-  .argument("[dir]", "target repo directory", ".")
-  .action(async (dir: string) => {
-    // Spawned detached by upkeep, so nothing here is user-visible and nothing
-    // may throw: a failure means the cached rules keep serving, which is the
-    // correct outcome for a brain that is momentarily unreachable.
-    try {
-      await pullBrain(resolve(dir), { home: homedir() });
-    } catch {
-      /* the next session tries again */
-    }
-  });
-
-program
-  .command("_update-check", { hidden: true })
-  .description("internal: refresh the cached latest-version answer")
-  .action(() => {
-    refreshUpdateCache();
-  });
-
-// Hidden for the same reason as _update-check: only ever spawned detached, by
-// maybeFlushInBackground. Running it by hand is harmless — it drains the queue.
-program
-  .command("_telemetry-flush", { hidden: true })
-  .description("internal: POST the queued anonymous usage events")
-  .action(async () => {
-    await runFlush();
-  });
-
-program
-  .command("telemetry")
-  .description("Show, inspect, or turn off the anonymous usage stats (see TELEMETRY.md)")
-  .argument("[action]", "status (default) | enable | disable | debug", "status")
-  .action((action: string) => {
-    switch (action) {
-      case "status":
-        console.log(formatStatus());
-        return;
-      case "enable":
-        patchState({ enabled: true });
-        console.log("telemetry: on — anonymous, aggregate-only. `graft telemetry status` for details.");
-        return;
-      case "disable":
-        // Also stamp the notice as shown: someone who has just opted out should
-        // not be told about telemetry again the next time they run a command.
-        patchState({ enabled: false, noticeShownAt: new Date().toISOString() });
-        console.log("telemetry: off. Nothing further will be recorded or sent.");
-        return;
-      case "debug":
-        console.log(formatDebug());
-        return;
-      default:
-        console.error(`✗ unknown action "${action}" — expected status, enable, disable, or debug`);
-        process.exit(1);
-    }
-  });
-
 program
   .command("version")
-  .description("Print the installed version and the latest published on npm")
+  .description("Print the installed version")
   .action(() => {
-    const latest = getNpmViewVersion();
-    console.log(formatVersionReport(currentVersion, latest));
-  });
-
-program
-  .command("upgrade")
-  .description("Upgrade the globally installed graft to the latest version on npm")
-  .action(() => {
-    const result = runUpgrade(import.meta.url);
-    console.log(formatUpgradeReport(result));
-    if (result.ran && !result.ok) process.exit(1);
+    console.log(`graft ${currentVersion}`);
   });
 
 program
@@ -646,7 +494,7 @@ program
   .option("--no-graph-rank", "rank by lexical relevance only, without the graph-connectivity re-rank (ablation/eval)")
   .option(...NO_REFRESH_FLAG)
   .action(async (query: string, dirArg: string | undefined, opts: { limit: string; source?: boolean; full?: boolean; in?: string; json?: boolean; refresh?: boolean; graphRank?: boolean }) => {
-    const dir = noteQuery(queryRoot(dirArg));
+    const dir = queryRoot(dirArg);
     await refreshBefore(dir, opts);
     const askGlobalDir = program.opts<GlobalOpts>().dir;
     if (readWorkspace(dir, askGlobalDir)) {
@@ -664,7 +512,6 @@ program
       process.exit(1);
       return;
     }
-    noteHit(r.hits.length > 0);
     if (opts.json) {
       console.log(JSON.stringify(r, null, 2));
     } else {
@@ -681,7 +528,7 @@ program
   .option("--json", "output the result as JSON")
   .option(...NO_REFRESH_FLAG)
   .action(async (file: string, dirArg: string | undefined, opts: { json?: boolean; refresh?: boolean }) => {
-    const dir = noteQuery(queryRoot(dirArg));
+    const dir = queryRoot(dirArg);
     await refreshBefore(dir, opts);
     const { skeleton, formatSkeleton } = await import("./ask/ask.js");
     const globalOpts = program.opts<{ dir?: string }>();
@@ -698,7 +545,7 @@ program
   .option("--json", "output the drift as JSON")
   .action(async (dirArg: string | undefined, opts: { extensions?: string[]; json?: boolean }) => {
     warnUnsupportedExtensions(opts.extensions);
-    const dir = noteQuery(queryRoot(dirArg));
+    const dir = queryRoot(dirArg);
     const checkGlobalDir = program.opts<GlobalOpts>().dir;
     if (readWorkspace(dir, checkGlobalDir)) {
       await runWorkspaceCheck(dir, checkGlobalDir);
@@ -764,7 +611,7 @@ program
     // in the command the caller just typed, and telling them to go build an index
     // first sends them off to fix the wrong thing.
     const tabs = parseTabs(opts.tabs);
-    const dir = noteQuery(queryRoot(dirArg));
+    const dir = queryRoot(dirArg);
     const { existsSync } = await import("node:fs");
     const { resolve, basename } = await import("node:path");
     const { spawn } = await import("node:child_process");
@@ -816,7 +663,7 @@ program
   .description("Serve the graph over MCP (stdio) — exposes graft_find_code, graft_trace_calls, graft_find_all, graft_file_api, graft_repo_map and graft_check_freshness as tools")
   .argument(...DIR_ARG)
   .action(async (dirArg: string | undefined) => {
-    const dir = noteQuery(queryRoot(dirArg));
+    const dir = queryRoot(dirArg);
     const { startMcpServer } = await import("./mcp/server.js");
     const globalOpts = program.opts<{ dir?: string }>();
     startMcpServer(dir, globalOpts.dir, currentVersion);
@@ -840,7 +687,7 @@ program
       dirArg: string | undefined,
       opts: { direction?: string; depth?: string; in?: string; json?: boolean; refresh?: boolean },
     ) => {
-      const dir = noteQuery(queryRoot(dirArg));
+      const dir = queryRoot(dirArg);
       await refreshBefore(dir, opts);
       const globalOpts = program.opts<{ dir?: string }>();
       if (!opts.json && readWorkspace(dir, globalOpts.dir)) {
@@ -881,7 +728,7 @@ program
   .option("--pr-author <who...>", "GitHub login, git name or email of the PR author, so they are left out of their own suggestions")
   .option(...NO_REFRESH_FLAG)
   .action(async (dirArg: string | undefined, opts: { base?: string; depth?: string; format?: string; name?: boolean; exportViz?: string; title?: string; owners?: boolean; prAuthor?: string[]; refresh?: boolean }) => {
-    const dir = noteQuery(queryRoot(dirArg));
+    const dir = queryRoot(dirArg);
     await refreshBefore(dir, opts);
     const { runBlastCommand } = await import("./blast/blast-cli.js");
     await runBlastCommand(dir, {
@@ -913,7 +760,7 @@ program
       dirArg: string | undefined,
       opts: { ignoreCase?: boolean; fixed?: boolean; in?: string; json?: boolean; refresh?: boolean },
     ) => {
-      const dir = noteQuery(queryRoot(dirArg));
+      const dir = queryRoot(dirArg);
       await refreshBefore(dir, opts);
       const globalOpts = program.opts<{ dir?: string }>();
       if (readWorkspace(dir, globalOpts.dir)) {
@@ -943,7 +790,7 @@ program
   .option("--json", "output as JSON")
   .option(...NO_REFRESH_FLAG)
   .action(async (dirArg: string | undefined, opts: { json?: boolean; maxDirs?: string; refresh?: boolean }) => {
-    const dir = noteQuery(queryRoot(dirArg));
+    const dir = queryRoot(dirArg);
     const root = resolve(dir);
     const globalOpts = program.opts<{ dir?: string }>();
     let maxDirsW: number | undefined;
@@ -1261,7 +1108,7 @@ function wireTarget(
     quiet?: boolean;
   },
 ): WireReport {
-    const { home, cliPath, plan, wantClaude } = ctx;
+    const { home, cliPath, wantClaude } = ctx;
     const quiet = ctx.quiet === true;
     const opts = quiet ? { ...ctx.opts, build: false } : ctx.opts;
     const report: WireReport = { retracted: [], warnings: [] };
@@ -1270,7 +1117,6 @@ function wireTarget(
       if (!quiet) console.error(line);
       else if (line.startsWith("⚠")) report.warnings.push(line);
     };
-    const wantStatusline = statuslineWanted({ statusline: opts.statusline });
 
     // Converge, don't just add. init writes the selected hosts; without this it
     // never touches the rest, so a repo wired by an older version (or by the same
@@ -1285,12 +1131,8 @@ function wireTarget(
     report.retracted = [...new Set(retracted.map((r) => r.hostId))];
 
     if (wantClaude) {
-      // `global`/`home` are threaded through alongside `statusline`: the claude layer
-      // writes under `~/.claude` now (hosts/claude-global.ts), so --no-global has to
-      // reach it or the flag would silently mean "no out-of-repo writes, except three".
-      const res = runInit(repo, { build: opts.build, cliPath, statusline: wantStatusline, global: opts.global, home });
+      const res = runInit(repo, { build: opts.build, cliPath });
       say(`✓ wrote ${res.settingsPath}`);
-      for (const s of res.shims) say(`✓ wrote ${s}`);
       say(`✓ wrote ${res.skill}`);
       if (res.mcp.action === "skipped-unparseable")
         say(`⚠ .mcp.json: ${res.mcp.path} left unchanged (not valid JSON) — add the graft server manually`);
@@ -1299,8 +1141,6 @@ function wireTarget(
       else
         say(`✓ mcp claude: ${res.mcp.path} (${res.mcp.action}) — restart Claude Code to load the graft MCP server`);
       say(res.built ? "✓ built the graph (graft build)" : "· skipped graph build");
-      if (!wantStatusline) say("· skipped Claude Code statusLine (--no-statusline)");
-      for (const w of res.warnings) say(`⚠ ${w}`);
     }
 
     // `ids` is already resolved, so hosts init is always driven by an explicit
@@ -1311,28 +1151,10 @@ function wireTarget(
         agents: others,
         home,
         mcp: opts.mcp,
-        hooks: opts.hooks,
-        global: opts.global,
       });
       for (const w of r.written) say(`✓ ${w.id}: ${w.path} (${w.action})`);
       for (const m of r.mcp) say(`✓ mcp ${m.id}: ${m.path} (${m.action})`);
-      for (const h of r.hooks) say(`✓ hook ${h.id}: ${h.path} (${h.action})`);
-      // Only worth saying when there was actually something out-of-repo to skip.
-      if (opts.global === false && selectedWrites(plan, ids).some((w) => w.scope === "global"))
-        say("· skipped out-of-repo writes (--no-global)");
     }
-
-    // Record WHICH graft wrote this repo's agent files, and under which flags.
-    // Every entry point compares this against the running binary and re-writes
-    // them on a mismatch, so an `npm i -g` upgrade reaches the hooks/skill/rules
-    // too — not just the binary. The flags ride along so a refresh replays the
-    // user's choices (notably --no-global) instead of overriding them.
-    writeStamp(repo, currentVersion, ids, {
-      global: opts.global !== false,
-      mcp: opts.mcp !== false,
-      hooks: opts.hooks !== false,
-      statusline: wantStatusline,
-    });
 
     // Every host's wiring points at graft/, so the graph is built whatever was
     // selected — not only when Claude Code is in the list (runInit does its own).
@@ -1584,8 +1406,7 @@ async function runTrailPullCommand(dir: string, opts: { dryRun?: boolean }): Pro
     process.exitCode = 1;
     return;
   }
-  const stamp = readStamp(repo);
-  const wired = [...new Set([...(stamp?.hosts ?? []), ...wiredHostIds(repo)])];
+  const wired = wiredHostIds(repo);
   const code = await runTrailPull(repo, link, { home: homedir(), wired, dryRun: opts.dryRun });
   if (code !== 0) process.exitCode = code;
 }
@@ -1827,7 +1648,7 @@ brain
 
     const ruleCount = rulesSoFar(last);
     const rules = `${fmt(ruleCount)} rule${ruleCount === 1 ? "" : "s"}`;
-    const wired = [...new Set([...(readStamp(repo)?.hosts ?? []), ...wiredHostIds(repo)])];
+    const wired = wiredHostIds(repo);
     const closing = () => {
       const line = suggestionsLine((last as RepoState | null)?.suggestions, wired, !firstPush);
       if (!line) return;

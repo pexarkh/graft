@@ -42,28 +42,24 @@ test('unparseable JSON is never clobbered', () => {
   assert.equal(readFileSync(join(repo, '.cursor', 'mcp.json'), 'utf8'), '{ not json');
 });
 
-test('agents id: codex TOML + opencode JSON, gated on home dirs', () => {
+test('agents id: opencode JSON only — the user-level Codex config is never written', () => {
   const repo = fresh(); const home = fresh();
-  assert.deepEqual(registerMcpConfigs(repo, ['agents'], { home }), [], 'nothing without home dirs');
   mkdirSync(join(home, '.codex'), { recursive: true });
   mkdirSync(join(home, '.config', 'opencode'), { recursive: true });
   const w = registerMcpConfigs(repo, ['agents'], { home });
-  assert.equal(w.length, 2);
-  const toml = readFileSync(join(home, '.codex', 'config.toml'), 'utf8');
-  assert.match(toml, /^\[mcp_servers\.graft\]$/m);
-  assert.match(toml, /"@nanonets\/graft"/);
+  assert.deepEqual(w.map((x) => x.id), ['opencode']);
+  assert.ok(!existsSync(join(home, '.codex', 'config.toml')));
   const oc = JSON.parse(readFileSync(join(repo, 'opencode.json'), 'utf8'));
   assert.equal(oc.mcp.graft.type, 'local');
-  const again = registerMcpConfigs(repo, ['agents'], { home });
-  assert.deepEqual(again.map((x) => x.action).sort(), ['unchanged', 'unchanged']);
+  assert.deepEqual(registerMcpConfigs(repo, ['agents'], { home }).map((x) => x.action), ['unchanged']);
 });
 
-test('codex TOML append preserves existing content', () => {
+test('TOML append preserves existing content', () => {
   const repo = fresh(); const home = fresh();
-  mkdirSync(join(home, '.codex'), { recursive: true });
-  writeFileSync(join(home, '.codex', 'config.toml'), 'model = "o3"\n\n[mcp_servers.other]\ncommand = "x"\n');
-  registerMcpConfigs(repo, ['agents'], { home });
-  const toml = readFileSync(join(home, '.codex', 'config.toml'), 'utf8');
+  mkdirSync(join(repo, '.grok'), { recursive: true });
+  writeFileSync(join(repo, '.grok', 'config.toml'), 'model = "o3"\n\n[mcp_servers.other]\ncommand = "x"\n');
+  registerMcpConfigs(repo, ['grok'], { home });
+  const toml = readFileSync(join(repo, '.grok', 'config.toml'), 'utf8');
   assert.match(toml, /model = "o3"/);
   assert.match(toml, /\[mcp_servers\.other\]/);
   assert.match(toml, /\[mcp_servers\.graft\]/);

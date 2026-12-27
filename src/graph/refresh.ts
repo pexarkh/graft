@@ -1,30 +1,20 @@
 /**
  * `ensureFreshGraph` — the pre-query gate that keeps retrieval honest.
  *
- * Freshness used to be someone else's job: the Claude Code `Stop` hook spawned a
- * background `graft build` *after* the turn ended, so every query an agent made
- * between its first edit and the end of the turn answered from a graph that no
- * longer matched the file it had just changed. Worse, an edit made outside the
- * agent (your editor, a branch switch, a stash) set no `dirty` flag at all, so
- * nothing ever triggered a resync.
+ * An agent's queries between its first edit and the end of its turn have to answer
+ * from the code as it is now, and so do queries after a branch switch or an edit
+ * made in an editor. So freshness lives in the query path: every retrieval call
+ * probes the working tree (`fingerprint.ts`, ~3ms) and, when something moved,
+ * rebuilds the structural graph before answering. Properties worth keeping:
  *
- * So freshness moves into the query path: every retrieval call probes the working
- * tree (`fingerprint.ts`, ~3ms) and, when something moved, rebuilds the structural
- * graph before answering. Properties worth keeping:
- *
- * - **$0 and offline.** Tier-1 only — never a summarizer, never `--deep`. Same
- *   money guard `claude/sync-run.ts` carries: auto-anything must not spend money.
+ * - **$0 and offline.** Tier-1 only — never a summarizer, never `--deep`.
  * - **Never fatal.** A failed refresh degrades to answering from the graph on
  *   disk. A query that works today must not start failing because a rebuild did.
- * - **Never a stampede.** It takes the same `graft/.cache/.sync.lock` the
- *   background sync uses, so concurrent MCP calls and the Stop hook can't pile up
- *   rebuilds on top of each other.
+ * - **Never a stampede.** It takes `graft/.cache/.sync.lock`, so concurrent MCP
+ *   calls can't pile up rebuilds on top of each other.
  * - **Writes only what a query reads** (`graphOnly`): the graph, the `ask` sidecar,
- *   the freshness record. Not the markdown cards, not `INDEX.md`, not `.gitignore`.
- *   Those belong to an explicit `graft build` — which the `Stop` hook already runs
- *   at the end of a turn — so retrieval stays cheap and a read stays a read. It
- *   also leaves `stats.json` alone, so that same `Stop` hook still sees `dirty` and
- *   still rebuilds the passive surface.
+ *   the freshness record. Not the markdown cards and not `INDEX.md`; those belong
+ *   to an explicit `graft build`.
  *
  * One case is not drift but absence: inside a git worktree there is no graph at all,
  * because `graft/` is gitignored and so was never checked out. The gate covers that
@@ -206,9 +196,8 @@ export async function ensureFreshGraph(root: string, opts: RefreshOptions = {}):
       }
       // Tier-1 only: no summarizer, so no LLM call and no network, ever. And
       // `graphOnly`: write the graph, the ask sidecar and the fingerprint, nothing
-      // else. The markdown projections under `graft/` stay the `Stop` hook's job —
-      // a query has no business rewriting the repo's `.gitignore` or churning every
-      // card's mtime, and skipping them is most of what keeps this cheap.
+      // else. The markdown projections under `graft/` belong to `graft build`, and
+      // skipping them is most of what keeps this cheap.
       // A `--only-dir` build recorded its whitelist in the fingerprint; re-apply it
       // here so an auto-rebuild keeps the same limited file set instead of silently
       // widening to the whole tree.

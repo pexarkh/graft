@@ -15,6 +15,8 @@
  * hashes. No file contents, no diffs, no source.
  */
 import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   buildDigest,
   newThreadReadCache,
@@ -37,7 +39,20 @@ import {
   readTestNames,
 } from "../app/sources.js";
 import type { GraphV1 } from "../graph/types.js";
-import { readStamp, wiredHostIds } from "../upkeep.js";
+import { HOSTS } from "../hosts/registry.js";
+import { START } from "../hosts/sections.js";
+
+export function wiredHostIds(repo: string): string[] {
+  const ids: string[] = [];
+  if (existsSync(join(repo, ".claude", "skills", "graft", "SKILL.md")) || existsSync(join(repo, ".claude", "helpers", "graft-hooks.cjs"))) ids.push("claude");
+  for (const host of HOSTS) {
+    const path = join(repo, host.relPath);
+    if (!existsSync(path)) continue;
+    if (host.kind === "section" && !readFileSync(path, "utf8").includes(START)) continue;
+    ids.push(host.id);
+  }
+  return ids;
+}
 import { baseUrlFor, type BrainLink } from "./link.js";
 import { postDigestOnce, uploadDigest, type UploadCaps, type UploadOptions } from "./upload.js";
 
@@ -286,7 +301,7 @@ export async function buildEarlyDigest(
  */
 export function pickedAgents(root: string): string[] {
   try {
-    return [...new Set([...(readStamp(root)?.hosts ?? []), ...wiredHostIds(root)])];
+    return wiredHostIds(root);
   } catch {
     return [];
   }

@@ -219,13 +219,11 @@ export function mcpTargets(
   return out;
 }
 
-export function registerMcpConfigs(
-  repo: string,
-  ids: string[],
-  opts: { home?: string; global?: boolean } = {},
-): McpWrite[] {
+/** Write the registrations that live inside the repo. Targets outside it are only
+ * listed so `uninstall` can find what older versions wrote there. */
+export function registerMcpConfigs(repo: string, ids: string[], opts: { home?: string } = {}): McpWrite[] {
   return mcpTargets(repo, ids, opts)
-    .filter((t) => opts.global !== false || t.scope !== 'global')
+    .filter((t) => t.scope !== 'global')
     .map((t) =>
       t.format === 'toml'
         ? upsertCodexToml(t.id, t.path)

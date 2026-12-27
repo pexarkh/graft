@@ -35,47 +35,13 @@ test('planInit writes nothing — it only describes', () => {
   assert.deepEqual(readdirSync(repo), []);
 });
 
-/**
- * The claude layer used to be entirely repo-scoped. It no longer is, deliberately:
- * a repo-only install is invisible to a `git worktree add` of a repo whose
- * `.gitignore` covers `.mcp.json` / `.claude/settings.json`, and the user-level copy
- * is the only place a `.gitignore` cannot reach. See src/hosts/claude-global.ts.
- */
-test('claude writes: five in the repo, three in ~ that no .gitignore can eat', () => {
-  const home = fullHome();
+test('claude writes three files, all in the repo', () => {
   const repo = fresh();
-  const claude = planInit(repo, { home, ids: ['claude'] })[0];
-
-  const repoWrites = claude.writes.filter((w) => w.scope === 'repo');
-  assert.equal(repoWrites.length, 5);
-  assert.ok(repoWrites.every((w) => w.path.startsWith(repo)));
-
-  const globals = claude.writes.filter((w) => w.scope === 'global');
+  const claude = planInit(repo, { home: fullHome(), ids: ['claude'] })[0];
   assert.deepEqual(
-    globals.map((w) => toPosixPath(w.path.slice(home.length))).sort(),
-    ['/.claude.json', '/.claude/helpers/graft-hooks.cjs', '/.claude/settings.json'],
+    claude.writes.map((w) => toPosixPath(w.path.slice(repo.length))).sort(),
+    ['/.claude/settings.json', '/.claude/skills/graft/SKILL.md', '/.mcp.json'],
   );
-  assert.ok(globals.every((w) => !w.path.startsWith(repo)), 'nothing global lands in the repo');
-});
-
-test('the three ~/.codex writes are scoped global', () => {
-  const home = fullHome();
-  const agents = planInit(fresh(), { home, ids: ['agents'] })[0];
-  const globals = agents.writes.filter((w) => w.scope === 'global');
-  assert.equal(globals.length, 3);
-  // Real filesystem paths, so compared in posix form rather than the platform's.
-  assert.deepEqual(
-    globals.map((w) => toPosixPath(w.path.slice(home.length))).sort(),
-    ['/.codex/config.toml', '/.codex/hooks.json', '/.codex/hooks/graft/graft-hooks.cjs'],
-  );
-});
-
-test('global writes vanish when the CLI is not installed', () => {
-  const agents = planInit(fresh(), { home: fresh(), ids: ['agents'] })[0];
-  assert.deepEqual(agents.writes.filter((w) => w.scope === 'global'), []);
-  // AGENTS.md is still planned — the instruction file does not depend on ~.
-  assert.equal(agents.writes.length, 1);
-  assert.match(agents.writes[0].path, /AGENTS\.md$/);
 });
 
 test('detected mirrors detectHosts; claude is always available', () => {
@@ -103,7 +69,6 @@ test('every path a real runHostsInit writes was in the plan, and vice versa', ()
   const actual = new Set([
     ...r.written.map((w) => w.path),
     ...r.mcp.map((m) => m.path),
-    ...r.hooks.map((h) => h.path),
   ]);
 
   assert.deepEqual([...actual].sort(), [...planned].sort());

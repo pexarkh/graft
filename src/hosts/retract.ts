@@ -29,9 +29,7 @@ import { homedir } from 'node:os';
 import { HOSTS } from './registry.js';
 import { ALL_MARKERS, type Markers } from './sections.js';
 import { mcpTargets, stripTomlSection } from './mcp-config.js';
-import { hookTargets } from './codex-hooks.js';
-import { antigravitySkillTargets } from './antigravity.js';
-import { claudeGlobalTargets } from './claude-global.js';
+import { antigravitySkillTargets, claudeGlobalTargets, claudeShimTargets, hookTargets } from './legacy.js';
 import { claudeTargets } from '../claude/init.js';
 import { isGraftAllowEntry, isGraftFooterRegex } from '../claude/settings-merge.js';
 import type { WriteScope } from './plan.js';
@@ -374,7 +372,7 @@ function targets(repo: string, opts: RetractOpts): Target[] {
   }
   for (const t of mcpTargets(repo, [...exclude], { home })) keptPaths.add(t.path);
   if (exclude.has('claude')) {
-    for (const t of claudeTargets(repo)) keptPaths.add(t.path);
+    for (const t of [...claudeTargets(repo), ...claudeShimTargets(repo)]) keptPaths.add(t.path);
     for (const t of claudeGlobalTargets(home)) keptPaths.add(t.path);
   }
   if (exclude.has('agents')) for (const t of hookTargets(home)) keptPaths.add(t.path);
@@ -422,7 +420,8 @@ function targets(repo: string, opts: RetractOpts): Target[] {
 
   // 3. Claude Code: settings fragments, both shims, the skill, and the .mcp.json key.
   if (!exclude.has('claude')) {
-    const [settings, statusline, hooks, skill, mcp] = claudeTargets(repo).map((t) => t.path);
+    const [settings, skill, mcp] = claudeTargets(repo).map((t) => t.path);
+    const [statusline, hooks] = claudeShimTargets(repo).map((t) => t.path);
     for (const t of [
       { hostId: 'claude', path: settings, what: 'statusline + hooks + allowlist + footer regex', scope: 'repo', run: (a) => stripClaudeSettings(settings, a) },
       { hostId: 'claude', path: statusline, what: 'statusline shim', scope: 'repo', run: (a) => removeFile(statusline, a) },

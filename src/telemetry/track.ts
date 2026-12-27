@@ -22,7 +22,9 @@ import type { AgentHost } from './contract.js';
 import { enqueue } from './queue.js';
 import { telemetryOn } from './gate.js';
 import { installId, patchState, readState, repoId } from './identity.js';
-import { runningVersion } from '../upkeep.js';
+import { readCurrentVersion } from '../cli-meta.js';
+
+const runningVersion = (): string => readCurrentVersion(new URL('../cli.js', import.meta.url).href);
 
 /** One queued event, exactly as it will be sent. */
 export interface QueuedEvent {

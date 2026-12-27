@@ -1,12 +1,8 @@
-import { mkdirSync, writeFileSync, readFileSync, chmodSync } from 'node:fs';
-import { join, dirname, relative, isAbsolute } from 'node:path';
-import { homedir } from 'node:os';
+import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { installClaudeGlobal, type GlobalWrite } from '../hosts/claude-global.js';
 import { mergeGraftSettings } from './settings-merge.js';
-import { statuslineShim, hooksShim } from './shim-template.js';
 import { skillTemplate } from './skill-template.js';
-import { claudeDistDir } from './paths.js';
 import { mergeJsonKey, serverEntry, type McpWrite } from '../hosts/mcp-config.js';
 import { hasGraftIndex } from '../graph/root.js';
 import type { PlannedWrite } from '../hosts/plan.js';
@@ -20,9 +16,7 @@ export function claudeTargets(dir: string): PlannedWrite[] {
   const t = (path: string, what: string, kind: PlannedWrite['kind'] = 'claude'): PlannedWrite =>
     ({ hostId: 'claude', id: 'claude', path, scope: 'repo', kind, what });
   return [
-    t(join(dir, '.claude', 'settings.json'), 'graft statusline + hook blocks'),
-    t(join(dir, '.claude', 'helpers', 'graft-statusline.cjs'), 'statusline shim'),
-    t(join(dir, '.claude', 'helpers', 'graft-hooks.cjs'), 'hooks shim'),
+    t(join(dir, '.claude', 'settings.json'), 'graft permission allowlist'),
     t(join(dir, '.claude', 'skills', 'graft', 'SKILL.md'), 'graft skill'),
     // Tagged 'mcp' so the picker doesn't label Claude Code as having no MCP.
     t(join(dir, '.mcp.json'), 'mcpServers.graft', 'mcp'),
@@ -52,43 +46,23 @@ export function buildGraphIfMissing(dir: string, opts: { build?: boolean; cliPat
 
 export interface InitResult {
   settingsPath: string;
-  shims: string[];
   skill: string;
   /** the `.mcp.json` write registering the graft MCP server for Claude Code. */
   mcp: McpWrite;
-  /** the user-level writes under `~/.claude`, empty when `global: false`. */
-  global: GlobalWrite[];
-  warnings: string[];
   built: boolean;
 }
 
-export function runInit(
-  dir: string,
-  opts: { build?: boolean; cliPath?: string; statusline?: boolean; global?: boolean; home?: string } = {},
-): InitResult {
+export function runInit(dir: string, opts: { build?: boolean; cliPath?: string } = {}): InitResult {
   // Same list `--dry-run` and the picker report, so the two can't drift apart.
-  const [settings, statusline, hooks, skill, mcpTarget] = claudeTargets(dir).map((t) => t.path);
+  const [settingsPath, skillPath, mcpTarget] = claudeTargets(dir).map((t) => t.path);
 
-  mkdirSync(dirname(statusline), { recursive: true });
-
-  const settingsPath = settings;
+  mkdirSync(dirname(settingsPath), { recursive: true });
   let existing: Record<string, any> = {};
   try { existing = JSON.parse(readFileSync(settingsPath, 'utf8')); } catch { /* none/invalid → start fresh */ }
-  const { merged, warnings } = mergeGraftSettings(existing, { statusline: opts.statusline });
-  writeFileSync(settingsPath, `${JSON.stringify(merged, null, 2)}\n`);
-
-  const sl = statusline;
-  const hk = hooks;
-  // <pkg>/dist/claude — the shims' primary resolution path. Repo-relative when graft runs from
-  // this very checkout (its own repo), so the committed shim carries no machine-specific path.
-  const rel = relative(dir, claudeDistDir());
-  const bakedDir = rel.startsWith('..') || isAbsolute(rel) ? claudeDistDir() : rel;
-  writeFileSync(sl, statuslineShim(bakedDir)); chmodSync(sl, 0o755);
-  writeFileSync(hk, hooksShim(bakedDir)); chmodSync(hk, 0o755);
+  writeFileSync(settingsPath, `${JSON.stringify(mergeGraftSettings(existing), null, 2)}\n`);
 
   // Install the graft skill — the piece that redirects the agent to graft/ before it
-  // greps source. Overwritten each run (graft owns this file), like the shims above.
-  const skillPath = skill;
+  // greps source. Overwritten each run (graft owns this file).
   mkdirSync(dirname(skillPath), { recursive: true });
   writeFileSync(skillPath, skillTemplate());
 
@@ -97,13 +71,6 @@ export function runInit(
   // other hosts use (existing servers preserved; unparseable files skipped).
   const mcp = mergeJsonKey('claude', mcpTarget, 'mcpServers', serverEntry());
 
-  // The same wiring again, one level up in `~/.claude`, because everything above
-  // this line can be erased by a `.gitignore` and lost to `git worktree add`. See
-  // hosts/claude-global.ts for the failure that motivates it. Gated on the same
-  // flag `registerMcpConfigs` uses, so `--no-global` still means "nothing outside
-  // this repo".
-  const global = opts.global === false ? [] : installClaudeGlobal(opts.home ?? homedir());
-
   const built = buildGraphIfMissing(dir, opts);
-  return { settingsPath, shims: [sl, hk], skill: skillPath, mcp, global, warnings, built };
+  return { settingsPath, skill: skillPath, mcp, built };
 }

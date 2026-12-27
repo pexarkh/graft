@@ -147,19 +147,6 @@ test('tilde shortens home paths and leaves others alone', () => {
   assert.equal(tilde(sibling, home), sibling);
 });
 
-test('describeWrites names out-of-repo writes as machine-wide', () => {
-  const repo = fresh(); const home = fullHome();
-  const agents = planInit(repo, { home, ids: ['agents'] })[0];
-  const summary = describeWrites(agents.writes, repo, home);
-  assert.match(summary, /AGENTS\.md/);
-  // `includes` rather than a regex: the expectation contains `sep`, which needs
-  // escaping in a pattern on Windows and reads worse for it.
-  assert.ok(
-    summary.includes(`+ 3 in ~${sep}.codex${sep} (machine-wide)`),
-    `machine-wide summary should name ~${sep}.codex${sep}, got: ${summary}`,
-  );
-});
-
 test('describeWrites flags hosts with no MCP target', () => {
   const repo = fresh(); const home = fullHome();
   const adal = planInit(repo, { home, ids: ['adal'] })[0];
@@ -171,7 +158,7 @@ test('describeWrites flags hosts with no MCP target', () => {
 test('describeWrites truncates long path lists', () => {
   const repo = fresh(); const home = fullHome();
   const claude = planInit(repo, { home, ids: ['claude'] })[0];
-  assert.match(describeWrites(claude.writes, repo, home), /\+2 more/);
+  assert.match(describeWrites(claude.writes, repo, home, 2), /\+1 more/);
 });
 
 test('renderPicker marks the cursor and folds undetected hosts into one line', () => {
@@ -203,40 +190,25 @@ test('a never selects an agent that is folded away', () => {
 test('compactWrites shows a folder written into several times once, and two entries at most', () => {
   const repo = fresh(); const home = fullHome();
   const [claude] = planInit(repo, { home, ids: ['claude'] });
-  assert.equal(compactWrites(claude.writes, repo, home), `.claude${sep}, .mcp.json · + 3 in ~${sep}`);
-  const cursor = planInit(repo, { home, ids: ['cursor'] })[0];
-  assert.match(compactWrites(cursor.writes, repo, home), /^[^,]+, [^,]+ \+\d+ more$/);
+  assert.equal(compactWrites(claude.writes, repo, home), `.claude${sep}, .mcp.json`);
+  const several = planInit(repo, { home, ids: ['claude', 'gemini', 'kiro'] }).flatMap((p) => p.writes);
+  assert.match(compactWrites(several, repo, home), /^[^,]+, [^,]+ \+\d+ more$/);
 });
 
-test('formatPlan separates repo writes from machine-wide ones', () => {
+test('formatPlan lists the selected agents\' files', () => {
   const repo = fresh(); const home = fullHome();
-  const plan = planInit(repo, { home });
-  const text = formatPlan(plan, ['claude', 'agents'], repo, home, false);
-  const repoAt = text.indexOf('would write — this repo:');
-  const globalAt = text.indexOf('affects ALL repos:');
-  assert.ok(repoAt >= 0 && globalAt > repoAt, 'repo section comes first');
-  assert.ok(text.includes(`~${sep}${join('.codex', 'hooks.json')}`), `plan should name the codex hooks file:\n${text}`);
-  assert.match(text, /SessionStart \/ UserPromptSubmit \/ PostToolUse \/ Stop/);
+  const text = formatPlan(planInit(repo, { home }), ['claude', 'agents'], repo, home, false);
+  assert.match(text, /would write — this repo:/);
+  assert.ok(text.includes(join('.claude', 'settings.json')), text);
+  assert.match(text, /AGENTS\.md/);
   assert.match(text, /nothing was written \(--dry-run\)/);
-  assert.match(text, /--no-global/);
 });
 
 test('formatPlan omits the machine-wide section when there is nothing global', () => {
-  // Cursor, not Claude Code: the claude layer now always carries three writes under
-  // `~/.claude` (src/hosts/claude-global.ts), so it can no longer stand in for a
-  // repo-only selection. Cursor is one — `.cursor/rules/` plus `.cursor/mcp.json`.
   const repo = fresh(); const home = fullHome();
-  const text = formatPlan(planInit(repo, { home }), ['cursor'], repo, home, false);
+  const text = formatPlan(planInit(repo, { home }), ['claude', 'agents', 'antigravity', 'cursor'], repo, home, false);
   assert.doesNotMatch(text, /affects ALL repos/);
   assert.doesNotMatch(text, /--no-global/);
-});
-
-test('formatPlan surfaces the claude layer\'s ~ writes as machine-wide', () => {
-  const repo = fresh(); const home = fullHome();
-  const text = formatPlan(planInit(repo, { home }), ['claude'], repo, home, false);
-  assert.match(text, /affects ALL repos/);
-  assert.match(text, /--no-global/);
-  assert.match(text, /\.claude\.json/);
 });
 
 test('formatPlan says so when nothing is selected', () => {
