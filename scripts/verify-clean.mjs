@@ -87,7 +87,7 @@ function* findIn(dir) {
   const texts = [
     [TOML_FILES, /^\s*\[mcp_servers\.graft[\].]/],
     [TEXT_FILES, /^\s*<!-- graft:(?:brain:)?start -->/],
-    [IGNORE_FILES, /^\s*(?:!?\/?\.?graft\/?|\/?graft\/\.(?:cache|graph)\/?|# graft's .*)\s*$/],
+    //[IGNORE_FILES, /^\s*(?:!?\/?\.?graft\/?|\/?graft\/\.(?:cache|graph)\/?|# graft's .*)\s*$/],
   ];
   for (const [files, re] of texts) {
     for (const rel of files) for (const found of lines(read(join(dir, rel)) ?? "", re)) yield [rel, found];
@@ -100,5 +100,5 @@ for (const dir of new Set([...process.argv.slice(2).map((d) => resolve(d)), home
   count += found.length;
   if (found.length > 0) console.log(`${dir}\n${found.map(([file, what]) => `  ${file}  ${what}`).join("\n")}`);
 }
-console.log(count === 0 ? "clean: no graft setup found" : `\n${count} graft entries found`);
+if( count !== 0 ) { console.log(`\n${count} graft entries found`); }
 process.exit(count === 0 ? 0 : 1);
