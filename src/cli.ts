@@ -19,6 +19,7 @@ import { AGENTS, agentIds } from "./hosts/registry.js";
 import { contextDirFor } from "./context/node-file.js";
 import { loadGraphCached } from "./graph/load.js";
 import { prepareQuery } from "./graph/query.js";
+import { formatStatus, graftStatus } from "./graph/status.js";
 import { isWorkspaceBuildRoot, readWorkspace, workspacePath, writeWorkspace } from "./graph/workspace.js";
 import { workspaceRepos, type WorkspaceScope } from "./graph/workspace-scope.js";
 import { hasGraftIndex, nearestGraftRoot } from "./graph/root.js";
@@ -478,6 +479,16 @@ program
     }
 
     if (bothMissing || markdownFail || wiringFail) process.exit(1);
+  });
+
+program
+  .command("status")
+  .description("Report whether a graph exists here and is current; never writes")
+  .argument("[dir]", "a folder in the repo or workspace", ".")
+  .option("--json", "output as JSON")
+  .action((dir: string, opts: { json?: boolean }) => {
+    const s = graftStatus(dir, program.opts<GlobalOpts>().dir);
+    console.log(opts.json ? JSON.stringify(s) : formatStatus(s));
   });
 
 program
