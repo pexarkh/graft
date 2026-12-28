@@ -26,10 +26,4 @@ transcripts/
 # a personal setup like the Claude settings above, not a shared artifact.
 .cursor/
 
-# graft's local repository settings — not committed.
-/.graft/
-
 bedrock.project.id
-
-# graft's local graph cache — regenerable, not committed (run `graft build`).
-/graft/
