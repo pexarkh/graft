@@ -10,8 +10,8 @@
  *
  * Nothing here guesses. There is no default rate and no env override: a model
  * we don't have a price for yields null, and the callers then render the token
- * count alone rather than a dollar figure we made up. A wrong number on the
- * statusline is worse than no number.
+ * count alone rather than a dollar figure we made up. A wrong number is worse than
+ * no number.
  */
 
 /** Input $/Mtok, list price, per model family. Output tokens are irrelevant —
@@ -87,7 +87,7 @@ export function dollarsSaved(
   if (!costMicros || !tokensBilled || savedTokens <= 0) return null;
   const usd = (savedTokens * (costMicros / tokensBilled)) / MICROS_PER_USD;
   // Belt and braces against a non-finite accumulator reaching a rendered
-  // surface: "$NaN" on the statusline is worse than no dollar figure at all.
+  // surface: "$NaN" is worse than no dollar figure at all.
   return Number.isFinite(usd) ? usd : null;
 }
 

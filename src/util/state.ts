@@ -1,53 +1,10 @@
-/**
- * The `graft/.cache/` sidecar state: the statusline's stats snapshot and the
- * build lock that serializes rebuilds.
- *
- * Lives in `util/` rather than `claude/` because two very different callers need
- * it: the Claude Code hooks (which flip `dirty` on an edit and clear it after a
- * background sync) and the graph's own pre-query auto-refresh
- * (`graph/refresh.ts`), which must take the same lock so the two never rebuild
- * on top of each other. `claude/state.ts` re-exports all of this, so nothing
- * outside had to change when it moved.
- */
+/** Per-repo files that are not the graph: the build lock and the saved build options. */
 import { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
-import { join, dirname, isAbsolute } from 'node:path';
-
-export interface Stats {
-  nodeCount: number; edgeCount: number; languages: string[];
-  totalCount: number; readyCount: number;
-  staleCount: number; dirty: boolean; syncing: boolean;
-  syncedAt: string | null; lastFile: string | null;
-}
+import { join, dirname } from 'node:path';
 
 export const LOCK_STALE_MS = 300000;
 
-export function emptyStats(): Stats {
-  return { nodeCount: 0, edgeCount: 0, languages: [], totalCount: 0, readyCount: 0,
-    staleCount: 0, dirty: false, syncing: false, syncedAt: null, lastFile: null };
-}
-
 const LOCK_FILE = '.sync.lock';
-
-/**
- * Where the pieces this module manages (the stats cache, the sync lock,
- * per-session state, the upkeep stamp) actually live when no caller-supplied
- * override is available. The Claude Code hooks, `sync-run`, the statusline,
- * and `upkeep` all resolve a bare project dir and never see an explicit
- * `--dir` — unlike a direct CLI invocation, which threads one through
- * `contextDirFor` (`context/node-file.ts`). This mirrors that same override
- * precedence for those entry points: `GRAFT_DIR` wins over the default
- * `<projectDir>/graft`, the same env var `resolveConfig` already honors for
- * the `--deep` LLM path. A relative `GRAFT_DIR` resolves against `projectDir`
- * so it holds regardless of the caller's cwd.
- */
-export function resolveContextDir(projectDir: string): string {
-  const override = process.env.GRAFT_DIR;
-  if (!override) return join(projectDir, 'graft');
-  return isAbsolute(override) ? override : join(projectDir, override);
-}
-
-export function cacheDir(projectDir: string): string { return join(resolveContextDir(projectDir), '.cache'); }
-function statsPath(d: string): string { return join(cacheDir(d), 'stats.json'); }
 
 export function readJson<T>(p: string): T | null {
   try { return JSON.parse(readFileSync(p, 'utf8')) as T; } catch { return null; }
@@ -77,9 +34,6 @@ export function writeJsonAtomic(p: string, value: unknown, compact = false): voi
     throw e;
   }
 }
-
-export function readStats(d: string): Stats | null { return readJson<Stats>(statsPath(d)); }
-export function writeStats(d: string, s: Stats): void { writeJsonAtomic(statsPath(d), s); }
 
 /**
  * Persisted per-repo build configuration. Explicit CLI choices live here so
@@ -141,26 +95,10 @@ export function readFollowSubmodules(d: string): boolean {
 export function readFollowNestedRepos(d: string): boolean {
   return readBuildConfig(d)?.followNestedRepos === true;
 }
-// Best-effort read-modify-write; not atomic across concurrent processes, but acceptable
-// for episodic hook writes (worst case is a lost update, not corruption).
-export function patchStats(d: string, patch: Partial<Stats>): Stats {
-  const next: Stats = { ...(readStats(d) ?? emptyStats()), ...patch };
-  writeStats(d, next);
-  return next;
-}
-
-export function acquireLock(d: string): boolean {
-  return acquireLockIn(cacheDir(d));
-}
-export function releaseLock(d: string): void {
-  releaseLockIn(cacheDir(d));
-}
 
 /**
- * The lock, addressed by cache dir rather than project dir. For the default layout
- * `<root>/graft/.cache` these are the same file, which is the point: the Claude Code
- * hooks lock by project dir and the graph's auto-refresh locks by the context dir it
- * is actually writing, and the two must collide so they can't rebuild at once.
+ * The lock that serializes rebuilds of one graph, addressed by the cache dir of the
+ * graph being written.
  */
 export function acquireLockIn(cache: string): boolean {
   const p = join(cache, LOCK_FILE);

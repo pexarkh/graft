@@ -14,7 +14,7 @@ import { ensureFreshChildren, ensureFreshGraph, refreshNote } from "../src/graph
 import { extractCachePath } from "../src/graph/extract-cache.js";
 import { fingerprintPath, isClean, probeDrift } from "../src/graph/fingerprint.js";
 import { readGraph, wiringPath } from "../src/graph/write.js";
-import { acquireLock, readStats, releaseLock, writeStats, emptyStats } from "../src/util/state.js";
+import { acquireLockIn, releaseLockIn } from "../src/util/state.js";
 import { callTool } from "../src/mcp/tools.js";
 import type { GraphV1 } from "../src/graph/types.js";
 import { chmodDenialUnavailable } from "./helpers.js";
@@ -31,6 +31,7 @@ function repo(): string {
 }
 
 const outOf = (d: string): string => join(d, "graft");
+const cacheDir = (d: string): string => join(d, "graft", ".cache");
 const graphOf = (d: string): GraphV1 => readGraph(wiringPath(outOf(d))) as GraphV1;
 const hasSymbol = (d: string, id: string): boolean => graphOf(d).nodes.some((n) => n.id === id);
 
@@ -133,44 +134,15 @@ test("a rebuild already in flight is waited out, then reported — never a hang"
   await buildGraph(d);
   writeFileSync(join(d, "src", "math.ts"), `${MATH}export const X = 1;\n`);
 
-  assert.equal(acquireLock(d), true, "hold the lock the way a background sync would");
+  assert.equal(acquireLockIn(cacheDir(d)), true, "hold the lock the way a background sync would");
   const started = Date.now();
   const r = await ensureFreshGraph(d);
   const waited = Date.now() - started;
-  releaseLock(d);
+  releaseLockIn(cacheDir(d));
 
   assert.equal(r.refreshed, false);
   assert.match(r.note ?? "", /already in flight/);
   assert.ok(waited >= 1000 && waited < 10000, `should wait out the lock briefly, waited ${waited}ms`);
-});
-
-/**
- * The gate must leave `stats.json` completely alone, and this is load-bearing rather
- * than merely tidy. `handleStop` only spawns the end-of-turn `graft build` when
- * `stats.dirty` is set. A refresh writes the graph but deliberately not the markdown
- * projections, so if it cleared `dirty` — which is exactly what "flip the statusline
- * to ✓ synced mid-turn" would mean — the one thing that rebuilds `graft/`'s cards
- * and INDEX.md would stop running, and the passive surface an agent greps would
- * never catch up.
- */
-test("a refresh leaves the statusline stats alone, so the Stop hook still fires", async () => {
-  const d = repo();
-  await buildGraph(d);
-  writeFileSync(join(d, "src", "math.ts"), `${MATH}export const X = 1;\n`);
-
-  // No stats file (a repo with no Claude Code wiring): nothing is created.
-  await ensureFreshGraph(d);
-  assert.equal(readStats(d), null);
-
-  writeStats(d, { ...emptyStats(), dirty: true, staleCount: 3 });
-  writeFileSync(join(d, "src", "math.ts"), `${MATH}export const Y = 2;\n`);
-  const r = await ensureFreshGraph(d);
-  assert.equal(r.refreshed, true, "the graph itself was rebuilt");
-
-  const s = readStats(d);
-  assert.equal(s?.dirty, true, "still dirty — the passive surface has not been rebuilt");
-  assert.equal(s?.staleCount, 3, "and the edit hook's count is not overwritten");
-  assert.equal(s?.syncedAt, null);
 });
 
 test("a failed rebuild still answers from the graph on disk", async (t) => {
@@ -202,8 +174,8 @@ test("a failed rebuild still answers from the graph on disk", async (t) => {
 
   // The lock must have been released, or every later query would report a
   // rebuild-in-flight that will never finish.
-  assert.equal(acquireLock(d), true);
-  releaseLock(d);
+  assert.equal(acquireLockIn(cacheDir(d)), true);
+  releaseLockIn(cacheDir(d));
 });
 
 /**
@@ -360,9 +332,9 @@ test("after waiting out another process's rebuild, the waiter does not rebuild t
 
   // Stand in for the process that got there first: take the lock, do the rebuild it
   // would have done, then release while our caller is still waiting.
-  assert.equal(acquireLock(d), true);
+  assert.equal(acquireLockIn(cacheDir(d)), true);
   setTimeout(() => {
-    void buildGraph(d).then(() => releaseLock(d));
+    void buildGraph(d).then(() => releaseLockIn(cacheDir(d)));
   }, 150);
 
   const r = await ensureFreshGraph(d);

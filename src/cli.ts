@@ -39,7 +39,7 @@ import { readCurrentVersion } from "./cli-meta.js";
 import { patchBuildConfig, type BuildConfig } from "./util/state.js";
 import { GITIGNORE_TIP, graphShowsInGit } from "./util/gitignore.js";
 import { normalizePathPrefix } from "./util/paths.js";
-import { latestSession, formatSessionStats } from "./claude/session-metrics.js";
+import { collectStats, formatStats } from "./stats/transcripts.js";
 
 const program = new Command();
 const currentVersion = readCurrentVersion(import.meta.url);
@@ -493,20 +493,22 @@ program
 
 program
   .command("stats")
-  .description("Show this agent session's graft-vs-source usage mix and tokens saved")
-  .argument(...DIR_ARG)
-  .option("--json", "output the session stats as JSON")
-  .action((dirArg: string | undefined, opts: { json?: boolean }) => {
-    // Reads local session JSON only — no graph, no network. This is how a Cursor
-    // user (no statusline) sees the numbers the Claude Code bar would show, and it
-    // works offline.
-    const dir = dirArg === undefined ? nearestGraftRoot(process.cwd(), program.opts<GlobalOpts>().dir).root : resolve(dirArg);
-    const s = latestSession(dir);
-    if (opts.json) {
-      console.log(JSON.stringify(s, null, 2));
-      return;
+  .description("How agents used graft, from Claude Code's transcripts: calls, other searches, file reads, tokens saved")
+  .option("--session <id>", "one session (default: the latest one started in this directory)")
+  .option("--repo [dir]", "all sessions started in dir (default: this directory) or below it")
+  .option("--json", "output as JSON")
+  .action(async (opts: { session?: string; repo?: string | true; json?: boolean }) => {
+    if (opts.session !== undefined && opts.repo !== undefined) {
+      console.error("✗ pass --session or --repo, not both");
+      process.exit(1);
     }
-    console.log(formatSessionStats(s));
+    const here = process.cwd();
+    const s = await collectStats(
+      opts.session !== undefined ? { session: opts.session }
+        : opts.repo !== undefined ? { allUnder: opts.repo === true ? here : resolve(opts.repo) }
+          : { latestIn: here },
+    );
+    console.log(opts.json ? JSON.stringify(s) : formatStats(s));
   });
 
 program
