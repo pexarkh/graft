@@ -1,108 +1,64 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { delimiter, join } from 'node:path';
+import { graftOnPath, mergeJsonKey, SERVER_ENTRY, stripTomlSection, upsertMcpToml } from '../src/hosts/mcp-config.js';
+import { tmpRepo } from './helpers.js';
 
-// The MCP launch command is resolved from PATH at init time; pin it to the npx
-// form so these expectations are the same on every machine.
-process.env.GRAFT_MCP_NPX = '1';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { registerMcpConfigs, serverEntry } from '../src/hosts/mcp-config.js';
+const fresh = (): string => tmpRepo('mcpcfg');
+const TABLE = '[mcp_servers.graft]\ncommand = "graft"\nargs = ["mcp"]\n';
 
-function fresh(): string { return mkdtempSync(join(tmpdir(), 'graft-mcpcfg-')); }
-
-test('cursor/gemini/kiro get repo-local JSON entries', () => {
-  const repo = fresh(); const home = fresh();
-  const w = registerMcpConfigs(repo, ['cursor', 'gemini', 'kiro'], { home });
-  assert.deepEqual(w.map((x) => x.action), ['created', 'created', 'created']);
-  const cursor = JSON.parse(readFileSync(join(repo, '.cursor', 'mcp.json'), 'utf8'));
-  assert.deepEqual(cursor.mcpServers.graft, { command: 'npx', args: ['-y', '@nanonets/graft', 'mcp'] });
-  assert.ok(existsSync(join(repo, '.gemini', 'settings.json')));
-  assert.ok(existsSync(join(repo, '.kiro', 'settings', 'mcp.json')));
+test('the server entry is always `graft mcp`', () => {
+  assert.deepEqual(SERVER_ENTRY, { command: 'graft', args: ['mcp'] });
 });
 
-test('existing config keys are preserved; re-run is unchanged', () => {
-  const repo = fresh(); const home = fresh();
-  mkdirSync(join(repo, '.cursor'), { recursive: true });
-  writeFileSync(join(repo, '.cursor', 'mcp.json'), JSON.stringify({ mcpServers: { other: { command: 'x' } } }));
-  registerMcpConfigs(repo, ['cursor'], { home });
-  const cfg = JSON.parse(readFileSync(join(repo, '.cursor', 'mcp.json'), 'utf8'));
-  assert.ok(cfg.mcpServers.other, 'foreign server preserved');
-  assert.ok(cfg.mcpServers.graft);
-  const again = registerMcpConfigs(repo, ['cursor'], { home });
-  assert.deepEqual(again.map((x) => x.action), ['unchanged']);
+test('JSON: other servers are preserved; a re-run is unchanged', () => {
+  const p = join(fresh(), '.mcp.json');
+  writeFileSync(p, JSON.stringify({ mcpServers: { other: { command: 'x' }, graft: { command: 'npx', args: ['old'] } } }));
+  assert.equal(mergeJsonKey(p, 'mcpServers', SERVER_ENTRY).action, 'updated');
+  assert.deepEqual(JSON.parse(readFileSync(p, 'utf8')), { mcpServers: { other: { command: 'x' }, graft: SERVER_ENTRY } });
+  assert.equal(mergeJsonKey(p, 'mcpServers', SERVER_ENTRY).action, 'unchanged');
 });
 
-test('unparseable JSON is never clobbered', () => {
-  const repo = fresh(); const home = fresh();
-  mkdirSync(join(repo, '.cursor'), { recursive: true });
-  writeFileSync(join(repo, '.cursor', 'mcp.json'), '{ not json');
-  const w = registerMcpConfigs(repo, ['cursor'], { home });
-  assert.deepEqual(w.map((x) => x.action), ['skipped-unparseable']);
-  assert.equal(readFileSync(join(repo, '.cursor', 'mcp.json'), 'utf8'), '{ not json');
-});
-
-test('agents id: opencode JSON only — the user-level Codex config is never written', () => {
-  const repo = fresh(); const home = fresh();
-  mkdirSync(join(home, '.codex'), { recursive: true });
-  mkdirSync(join(home, '.config', 'opencode'), { recursive: true });
-  const w = registerMcpConfigs(repo, ['agents'], { home });
-  assert.deepEqual(w.map((x) => x.id), ['opencode']);
-  assert.ok(!existsSync(join(home, '.codex', 'config.toml')));
-  const oc = JSON.parse(readFileSync(join(repo, 'opencode.json'), 'utf8'));
-  assert.equal(oc.mcp.graft.type, 'local');
-  assert.deepEqual(registerMcpConfigs(repo, ['agents'], { home }).map((x) => x.action), ['unchanged']);
-});
-
-test('TOML append preserves existing content', () => {
-  const repo = fresh(); const home = fresh();
-  mkdirSync(join(repo, '.grok'), { recursive: true });
-  writeFileSync(join(repo, '.grok', 'config.toml'), 'model = "o3"\n\n[mcp_servers.other]\ncommand = "x"\n');
-  registerMcpConfigs(repo, ['grok'], { home });
-  const toml = readFileSync(join(repo, '.grok', 'config.toml'), 'utf8');
-  assert.match(toml, /model = "o3"/);
-  assert.match(toml, /\[mcp_servers\.other\]/);
-  assert.match(toml, /\[mcp_servers\.graft\]/);
-});
-
-test('grok gets a repo-local TOML MCP section', () => {
-  const repo = fresh(); const home = fresh();
-  const w = registerMcpConfigs(repo, ['grok'], { home });
-  assert.deepEqual(w.map((x) => x.action), ['created']);
-  const toml = readFileSync(join(repo, '.grok', 'config.toml'), 'utf8');
-  assert.match(toml, /^\[mcp_servers\.graft\]$/m);
-  assert.match(toml, /"@nanonets\/graft"/);
-  const again = registerMcpConfigs(repo, ['grok'], { home });
-  assert.deepEqual(again.map((x) => x.action), ['unchanged']);
-});
-
-test('JSON with non-object mcpServers value is skipped', () => {
-  const repo = fresh(); const home = fresh();
-  mkdirSync(join(repo, '.cursor'), { recursive: true });
-  const badJson = '{"mcpServers": "not-an-object"}';
-  writeFileSync(join(repo, '.cursor', 'mcp.json'), badJson);
-  const w = registerMcpConfigs(repo, ['cursor'], { home });
-  assert.deepEqual(w.map((x) => x.action), ['skipped-unparseable']);
-  assert.equal(readFileSync(join(repo, '.cursor', 'mcp.json'), 'utf8'), badJson);
-});
-
-// The launch command: bare binary when graft is installed, npx otherwise. Never an
-// absolute path — these files are committed and shared between machines.
-test('serverEntry prefers the installed binary and falls back to npx', () => {
-  const saved = process.env.GRAFT_MCP_NPX;
-  delete process.env.GRAFT_MCP_NPX;
-  try {
-    assert.deepEqual(serverEntry({ onPath: true }), { command: 'graft', args: ['mcp'] });
-    assert.deepEqual(serverEntry({ onPath: false }), { command: 'npx', args: ['-y', '@nanonets/graft', 'mcp'] });
-    for (const e of [serverEntry({ onPath: true }), serverEntry({ onPath: false })]) {
-      assert.ok(!e.command.startsWith('/'), 'never an absolute path — configs get shared');
-    }
-  } finally {
-    if (saved !== undefined) process.env.GRAFT_MCP_NPX = saved;
+test('JSON that does not parse, or has the wrong shape, is never rewritten', () => {
+  for (const body of ['{ not json', '[]', '{"mcpServers": "not-an-object"}']) {
+    const p = join(fresh(), '.mcp.json');
+    writeFileSync(p, body);
+    assert.equal(mergeJsonKey(p, 'mcpServers', SERVER_ENTRY).action, 'skipped-unparseable');
+    assert.equal(readFileSync(p, 'utf8'), body);
   }
 });
 
-test('GRAFT_MCP_NPX overrides an installed binary', () => {
-  process.env.GRAFT_MCP_NPX = '1';
-  assert.equal(serverEntry({ onPath: true }).command, 'npx', 'the escape hatch wins');
+test('TOML: created with one table, unchanged on a re-run', () => {
+  const p = join(fresh(), '.codex', 'config.toml');
+  assert.equal(upsertMcpToml(p).action, 'created');
+  assert.equal(readFileSync(p, 'utf8'), TABLE);
+  assert.equal(upsertMcpToml(p).action, 'unchanged');
+});
+
+test('TOML: an old table is replaced and the rest of the file is kept', () => {
+  const p = join(fresh(), 'config.toml');
+  writeFileSync(p, 'model = "o3"\n\n[mcp_servers.graft]\ncommand = "OLD"\nargs = ["stale"]\n\n# mine\n[mcp_servers.other]\ncommand = "y"\n');
+  assert.equal(upsertMcpToml(p).action, 'updated');
+  const text = readFileSync(p, 'utf8');
+  assert.equal(text, `model = "o3"\n\n# mine\n[mcp_servers.other]\ncommand = "y"\n\n${TABLE}`);
+  assert.equal(upsertMcpToml(p).action, 'unchanged');
+});
+
+test("TOML: Codex's per-tool approvals survive init and go with uninstall", () => {
+  const approvals = '[mcp_servers.graft.tools.graft_find_code]\napproval_mode = "approve"\n';
+  const text = `${TABLE}\n${approvals}`;
+  assert.equal(stripTomlSection(text).rest, approvals);
+  assert.equal(stripTomlSection(text, { subtables: true }).rest, '');
+});
+
+test('graftOnPath looks for an executable file named graft', () => {
+  const empty = fresh(); const dir = fresh(); const bin = fresh();
+  mkdirSync(join(dir, 'graft'));
+  const file = join(bin, process.platform === 'win32' ? 'graft.cmd' : 'graft');
+  writeFileSync(file, '');
+  chmodSync(file, 0o755);
+  assert.equal(graftOnPath([empty, dir].join(delimiter)), false);
+  assert.equal(graftOnPath([empty, bin].join(delimiter)), true);
+  assert.equal(graftOnPath(''), false);
 });

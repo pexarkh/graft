@@ -5,24 +5,23 @@
  */
 import "dotenv/config";
 import { Command } from "commander";
-import { join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { statSync } from "node:fs";
+import { relative, resolve } from "node:path";
 import { Graft } from "./engine.js";
 import { resolveConfig, type EngineConfig } from "./ai/providers.js";
 import { formatUsage, formatUsageByModel } from "./ai/llm/types.js";
 import type { ProviderKind } from "./ai/llm/factory.js";
 import { formatCheckReport } from "./context/check.js";
 import { formatGraphCheckReport } from "./graph/check.js";
-import { buildGraphIfMissing, runInit } from "./claude/init.js";
-import { runHostsInit } from "./hosts/init.js";
-import { hostIds } from "./hosts/registry.js";
+import { initTargets, runInit } from "./hosts/init.js";
+import { graftOnPath } from "./hosts/mcp-config.js";
+import { AGENTS, agentIds } from "./hosts/registry.js";
 import { contextDirFor } from "./context/node-file.js";
 import { loadGraphCached } from "./graph/load.js";
 import { ensureFreshChildren, ensureFreshGraph, refreshNote } from "./graph/refresh.js";
 import { isWorkspaceBuildRoot, readWorkspace } from "./graph/workspace.js";
 import { hasGraftIndex, nearestGraftRoot } from "./graph/root.js";
 import { unsupportedExtensions, supportedExtensions } from "./graph/source-files.js";
-import { discoverWorkspaceChildren } from "./graph/scopes.js";
 import {
   runWorkspaceAsk,
   runWorkspaceBuild,
@@ -31,11 +30,7 @@ import {
   runWorkspaceGrep,
   runWorkspaceMap,
 } from "./graph/workspace-cli.js";
-import { formatInitEpilogue } from "./cli-epilogue.js";
-import { planInit, selectedWrites } from "./hosts/plan.js";
 import { planRetract, runRetract, changed, type Retraction } from "./hosts/retract.js";
-import { compactWrites, formatNonInteractiveHelp, formatPlan, runPicker } from "./cli-picker.js";
-import { buildGraphWithProgress } from "./claude/build-progress.js";
 import { homedir } from "node:os";
 import { readCurrentVersion } from "./cli-meta.js";
 import { patchBuildConfig, type BuildConfig } from "./util/state.js";
@@ -645,269 +640,57 @@ program
 
 program
   .command("init")
-  .description("Wire Graft into the AI coding agents used with this repo (instruction files + MCP server; full hooks + statusline + MCP for Claude Code)")
-  .argument("[dir]", "target repo directory", ".")
-  .option("--no-build", "skip building the graph (wire files only)")
-  .option("--agents <ids...>", `only these agents (${hostIds().join(", ")}, claude)`)
-  .option("--all-agents", "write instruction files for every known agent, detected or not")
-  .option("--no-agents", "Claude Code wiring only; skip other agents")
-  .option("--list-agents", "list known agent ids and exit")
-  .option("--no-mcp", "skip MCP server registration for other agents")
-  .option("--no-hooks", "skip hook installation for other agents")
-  .option("--no-statusline", "skip writing Claude Code statusLine (keep a user-defined one)")
-  .option("--dry-run", "print every file init would touch, then exit without writing")
-  .option("-y, --yes", "skip the picker and wire every detected agent (the pre-0.8 default)")
-  .option("--no-global", "skip writes outside this repo (the ~/.codex/ config + hooks)")
-  .option("--verbose", "print every file written, the graph build's own output and the closing banner")
-  .action(async (dir: string, opts: InitOptions) => {
-    await runInitCommand(dir, opts);
-  });
-
-/** `graft init`'s flags, as commander hands them over. */
-interface InitOptions { build?: boolean; agents?: string[]; allAgents?: boolean; listAgents?: boolean; mcp?: boolean; hooks?: boolean; statusline?: boolean; dryRun?: boolean; yes?: boolean; global?: boolean; verbose?: boolean }
-
-/** Repo-relative with forward slashes, for printing. */
-function shown(repo: string, path: string): string {
-  return relative(repo, path).split("\\").join("/");
-}
-
-async function runInitCommand(dir: string, opts: InitOptions): Promise<void> {
-    if (opts.listAgents) {
-      for (const id of [...hostIds(), "claude"]) console.log(id);
-      return;
-    }
-    const repo = resolve(dir);
-    const explicit = Array.isArray(opts.agents) ? opts.agents : undefined;
-
-    if (explicit) {
-      const validIds = [...hostIds(), "claude"];
-      const unknown = explicit.filter((id) => !validIds.includes(id));
-      if (unknown.length) {
-        console.error(`✗ unknown agent id(s): ${unknown.join(", ")} — valid: ${validIds.join(", ")}`);
-        process.exit(1);
-      }
-    }
-
-    // Which agents to wire, decided before anything is written. Explicit flags
-    // win; otherwise prompt on a TTY, and on a pipe write nothing rather than
-    // guessing (pre-0.8 this silently wired every agent the machine had ever
-    // installed — see --yes to get that back).
-    const home = homedir();
-    const plan = planInit(repo, { home });
-    const detectedIds = plan.filter((p) => p.detected).map((p) => p.id);
-    const noAgents = (opts as { agents?: unknown }).agents === false;
-
-    let ids: string[];
-    if (explicit) ids = explicit;
-    else if (opts.allAgents) ids = plan.map((p) => p.id);
-    else if (noAgents) ids = ["claude"];
-    else if (opts.yes || opts.dryRun) ids = detectedIds;
-    else if (process.stdin.isTTY && process.stderr.isTTY) {
-      const picked = await runPicker(plan, repo, home);
-      if (picked === null) {
-        console.error("· cancelled — nothing written");
-        return;
-      }
-      ids = picked.hosts;
-    } else {
-      console.error(formatNonInteractiveHelp(detectedIds));
-      return;
-    }
-
-    // Workspace parent: every child repo gets its OWN wiring too. A session
-    // opens at a repo root, not at the parent, and reads `.claude/` from there —
-    // wiring only the parent leaves each child with no skill, hooks, or MCP.
-    // The parent's own wiring stays (queries there federate across children).
-    // A built workspace lists its children (possibly narrowed by --only-dir); wire those.
-    const children = isWorkspaceBuildRoot(repo, program.opts<GlobalOpts>().dir)
-      ? (readWorkspace(repo, program.opts<GlobalOpts>().dir)?.children ?? discoverWorkspaceChildren(repo))
-      : [];
-    // Parent FIRST: its build is the workspace build, which builds every child's
-    // graph, so each child's own `buildGraphIfMissing` then finds one and no-ops.
-    const targets = [repo, ...children.map((c) => join(repo, c))];
-
-    if (opts.dryRun) {
-      console.error(formatPlan(plan, ids, repo, home));
-      for (const child of children)
-        console.error(`\n— ${child}/ (workspace child)\n` + formatPlan(planInit(join(repo, child), { home }), ids, join(repo, child), home));
-      return;
-    }
-    if (ids.length === 0) {
-      console.error("· no agents selected — nothing written");
-      return;
-    }
-
-    const wantClaude = ids.includes("claude");
-    const cliPath = fileURLToPath(import.meta.url);
-
-    if (children.length)
-      console.error(`· workspace: wiring ${repo} and ${children.length} child repo(s) — ${children.join(", ")}`);
-
-    // Today's output, file by file, behind --verbose. Everything else gets one
-    // line per step: the graph, then one per agent.
-    const verbose = opts.verbose === true;
-    const reports: WireReport[] = [];
-    for (const target of targets) {
-      if (verbose && target !== repo) console.error(`\n— ${relative(repo, target)}/`);
-      reports.push(wireTarget(target, ids, { home, cliPath, plan, opts, wantClaude, quiet: !verbose }));
-    }
-
-    // The graph, built once after the wiring: a workspace parent's build is
-    // the workspace build, so it covers every child.
-    let graphLine: string | null = null;
-    if (!verbose) {
-      const res = await buildGraphWithProgress(repo, { build: opts.build, cliPath });
-      for (const m of res.messages) console.error(m);
-      const existing = res.built ? null : loadGraphCached(contextDirFor(repo, children.length ? undefined : program.opts<GlobalOpts>().dir));
-      const fmt = (x: number) => x.toLocaleString("en-US");
-      if (res.graph) {
-        graphLine = `✓ graph built · ${fmt(res.graph.nodes)} nodes, ${fmt(res.graph.edges)} edges${res.graph.files ? ` from ${fmt(res.graph.files)} file${res.graph.files === 1 ? "" : "s"}` : ""}`;
-      } else if (res.built) {
-        graphLine = "✓ graph built";
-      } else if (res.failed) {
-        graphLine = "⚠ the graph build failed — run graft build to see why";
-      } else if (existing) {
-        graphLine = `✓ graph ready · ${fmt(existing.meta.nodeCount)} nodes, ${fmt(existing.meta.edgeCount)} edges`;
-      } else if (hasGraftIndex(repo)) {
-        graphLine = "✓ graph ready";
-      } else {
-        graphLine = "· skipped the graph build — run graft build";
-      }
-    }
-
-    if (!verbose) {
-      // Warnings and removals in full, whatever else is folded.
-      const removed = [...new Set(reports.flatMap((r) => r.retracted))];
-      for (const id of removed) console.error(`- removed ${id} — agent not selected`);
-      for (const w of reports.flatMap((r) => r.warnings)) console.error(w);
-      const writesFor = (id: string) =>
-        (plan.find((p) => p.id === id)?.writes ?? []).filter((w) => opts.global !== false || w.scope !== "global");
-      if (graphLine) console.error(graphLine);
-      const width = Math.max(...ids.map((id) => id.length));
-      for (const id of ids) {
-        const summary = compactWrites(writesFor(id), repo, home);
-        console.error(`✓ ${id.padEnd(width)}   ${summary}`.trimEnd());
-      }
-    }
-
-    if (!verbose) {
-      // What there is to commit: the top-level entries the picked agents wrote.
-      const tops: string[] = [];
-      for (const w of selectedWrites(plan, ids)) {
-        if (w.scope !== "repo") continue;
-        const parts = shown(repo, w.path).split("/");
-        const top = parts.length > 1 ? `${parts[0]}/` : parts[0]!;
-        if (!tops.includes(top)) tops.push(top);
-      }
-      console.error("· restart your agents so a new session picks up graft");
-      if (tops.length)
-        console.error(`· commit ${tops.slice(0, 4).join(" ")}${tops.length > 4 ? ` +${tops.length - 4} more` : ""} to share it — graft/ stays local and git-ignored`);
-    }
-
-    // One epilogue for the whole run. A workspace parent holds no nodes of its
-    // own, so the totals come from the children — the graph the user actually got.
-    const globalDir = program.opts<GlobalOpts>().dir;
-    const graphs = (children.length ? children.map((c) => join(repo, c)) : [repo])
-      .map((d) => loadGraphCached(contextDirFor(d, children.length ? undefined : globalDir)))
-      .filter((g): g is NonNullable<typeof g> => g !== null);
-    if (verbose) console.error(
-      "\n" +
-        formatInitEpilogue({
-          graphBuilt: graphs.length > 0,
-          nodes: graphs.reduce((n, g) => n + g.meta.nodeCount, 0),
-          edges: graphs.reduce((n, g) => n + g.meta.edgeCount, 0),
-        }),
-    );
-}
-
-/** What one target's wiring did, for the compact summary to report. */
-interface WireReport {
-  /** Hosts whose files were removed because they were not selected. */
-  retracted: string[];
-  /** ⚠ lines, printed in full. */
-  warnings: string[];
-}
-
-/** One repo's worth of `init` writes — the parent, then each workspace child. */
-function wireTarget(
-  repo: string,
-  ids: string[],
-  ctx: {
-    home: string;
-    cliPath: string;
-    plan: ReturnType<typeof planInit>;
-    wantClaude: boolean;
-    opts: { build?: boolean; mcp?: boolean; hooks?: boolean; global?: boolean; statusline?: boolean };
-    /** Collect warnings and removals instead of printing a line per file, and
-     *  leave the graph build to the caller (see buildGraphWithProgress). */
-    quiet?: boolean;
-  },
-): WireReport {
-    const { home, cliPath, wantClaude } = ctx;
-    const quiet = ctx.quiet === true;
-    const opts = quiet ? { ...ctx.opts, build: false } : ctx.opts;
-    const report: WireReport = { retracted: [], warnings: [] };
-    // Every per-file line goes through here; in quiet mode only ⚠ lines survive.
-    const say = (line: string) => {
-      if (!quiet) console.error(line);
-      else if (line.startsWith("⚠")) report.warnings.push(line);
+  .description("Write the files the named coding agents need to use graft, inside this directory only")
+  .argument("[dir]", "directory to set up", ".")
+  .option("--agents <ids...>", `agents to set up: ${agentIds().join(", ")}`)
+  .option("--no-mcp", "skip the MCP server entries")
+  .option("--dry-run", "print the files init would write, then exit without writing")
+  .action((dir: string, opts: { agents?: string[]; mcp: boolean; dryRun?: boolean }) => {
+    const fail = (message: string): never => {
+      console.error(message);
+      process.exit(1);
     };
-
-    // Converge, don't just add. init writes the selected hosts; without this it
-    // never touches the rest, so a repo wired by an older version (or by the same
-    // version with different --agents) keeps that run's files forever — and
-    // `reconcileWiring` then keeps them *up to date*, which is worse than stale.
-    // Retract every host NOT being written now; `exclude` spares the ones about to
-    // be rewritten, and the graph cache is kept (init is one step from using it).
-    const retracted = changed(
-      runRetract(repo, { home, apply: true, global: opts.global, cache: false, exclude: ids }),
-    ).filter((r) => r.action !== "skipped-unparseable");
-    for (const r of retracted) say(`- removed ${r.path} (${r.what}) — agent not selected`);
-    report.retracted = [...new Set(retracted.map((r) => r.hostId))];
-
-    if (wantClaude) {
-      const res = runInit(repo, { build: opts.build, cliPath });
-      say(`✓ wrote ${res.settingsPath}`);
-      say(`✓ wrote ${res.skill}`);
-      if (res.mcp.action === "skipped-unparseable")
-        say(`⚠ .mcp.json: ${res.mcp.path} left unchanged (not valid JSON) — add the graft server manually`);
-      else if (res.mcp.action === "unchanged")
-        say(`· mcp claude: ${res.mcp.path} (already registered)`);
-      else
-        say(`✓ mcp claude: ${res.mcp.path} (${res.mcp.action}) — restart Claude Code to load the graft MCP server`);
-      say(res.built ? "✓ built the graph (graft build)" : "· skipped graph build");
+    const repo = resolve(dir);
+    if (!opts.agents) {
+      const width = Math.max(...agentIds().map((id) => id.length));
+      return fail(
+        "✗ name the agents to set up — nothing written\n" +
+          AGENTS.map((a) => `  ${a.id.padEnd(width)}  ${a.name}`).join("\n") +
+          "\n\nexample: graft init . --agents claude",
+      );
     }
-
-    // `ids` is already resolved, so hosts init is always driven by an explicit
-    // list — never by its own detection fallback.
-    const others = ids.filter((id) => id !== "claude");
-    if (others.length > 0) {
-      const r = runHostsInit(repo, {
-        agents: others,
-        home,
-        mcp: opts.mcp,
-      });
-      for (const w of r.written) say(`✓ ${w.id}: ${w.path} (${w.action})`);
-      for (const m of r.mcp) say(`✓ mcp ${m.id}: ${m.path} (${m.action})`);
+    const ids = opts.agents;
+    const unknown = ids.filter((id) => !agentIds().includes(id));
+    if (unknown.length) {
+      return fail(`✗ unknown agent: ${unknown.join(", ")} — valid ids: ${agentIds().join(", ")}. Nothing written.`);
     }
-
-    // Every host's wiring points at graft/, so the graph is built whatever was
-    // selected — not only when Claude Code is in the list (runInit does its own).
-    if (!wantClaude) {
-      if (!quiet)
-        say(
-          buildGraphIfMissing(repo, { build: opts.build, cliPath })
-            ? "✓ built the graph (graft build)"
-            : "· skipped graph build",
-        );
+    if (!statSync(repo, { throwIfNoEntry: false })?.isDirectory()) return fail(`✗ not a directory: ${repo}`);
+    if (opts.mcp && !graftOnPath()) {
+      return fail(
+        "✗ there is no `graft` command on your PATH, and agents start the MCP server with it — nothing written.\n" +
+          "  Install it, or pass --no-mcp to skip the MCP entries.",
+      );
     }
-    return report;
-}
+    if (opts.dryRun) {
+      console.error(`would write in ${repo}:`);
+      for (const f of initTargets(ids, opts)) console.error(`  ${f.relPath}`);
+      return;
+    }
+    const writes = runInit(repo, ids, opts);
+    for (const w of writes) {
+      const shown = relative(repo, w.path);
+      if (w.action === "skipped-unparseable") console.error(`⚠ ${shown}: graft can't read this file, so it was left as it is — add graft by hand`);
+      else console.error(`${w.action === "unchanged" ? "·" : "✓"} ${shown} (${w.action})`);
+    }
+    for (const a of AGENTS) if (ids.includes(a.id) && a.note && opts.mcp) console.error(`· ${a.note}`);
+    if (!hasGraftIndex(repo)) console.error("next: run graft build");
+    if (writes.some((w) => w.action === "skipped-unparseable")) process.exitCode = 1;
+  });
 
 /** Group a retraction report by host, so the output reads as "what leaves each agent". */
 function formatRetractions(rs: Retraction[], apply: boolean): string {
   const hit = changed(rs);
-  if (hit.length === 0) return "· nothing to remove — no graft wiring found here";
+  if (hit.length === 0) return "· nothing to remove";
   const verb = apply ? "removed" : "would remove";
   const lines: string[] = [];
   const byHost = new Map<string, Retraction[]>();
@@ -927,7 +710,7 @@ function formatRetractions(rs: Retraction[], apply: boolean): string {
             : "~";
       const note =
         r.action === "skipped-unparseable"
-          ? " — not valid JSON, left untouched (remove the graft entry by hand)"
+          ? " — can't be parsed, left untouched (remove the graft entry by hand)"
           : r.action === "deleted"
             ? ` (${r.what} — deleted)`
             : ` (${r.what})`;
@@ -940,11 +723,11 @@ function formatRetractions(rs: Retraction[], apply: boolean): string {
 
 program
   .command("uninstall")
-  .description("Remove every file and config entry graft has written to this repo (the inverse of init)")
+  .description("Remove every file and config entry any version of graft wrote here")
   .argument("[dir]", "target repo directory", ".")
   .option("-y, --yes", "actually remove (without this, prints what it would remove and exits)")
-  .option("--keep-cache", "keep graft/ and the .gitignore entries — wiring only")
-  .option("--no-global", "leave out-of-repo files alone (~/.codex, ~/.gemini)")
+  .option("--keep-cache", "keep the graph in graft/ and the saved build options")
+  .option("--no-global", "leave files in the home directory alone (~/.claude, ~/.codex, ~/.gemini, ~/.graft)")
   .action((dir: string, opts: { yes?: boolean; keepCache?: boolean; global?: boolean }) => {
     const repo = resolve(dir);
     const home = homedir();
@@ -963,7 +746,7 @@ program
     console.error(
       bad.length
         ? `\n⚠ ${bad.length} file(s) could not be parsed and were left as-is — see above.`
-        : "\n✓ graft fully removed. `graft init` re-wires from scratch.",
+        : "\n✓ done",
     );
   });
 

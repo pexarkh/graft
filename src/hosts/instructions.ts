@@ -1,8 +1,4 @@
-/**
- * The one canonical Graft instruction block, rendered into each host's
- * native format. Content changes happen HERE only; renderers just wrap it.
- */
-
+/** The instruction block written into AGENTS.md and GEMINI.md. */
 export function instructionBody(): string {
   return `## Graft — repo context graph
 
@@ -43,26 +39,4 @@ re-read whole files.
 
 The graph refreshes itself before every query, so results already reflect
 uncommitted edits. You do not need to run \`graft build\` after editing.`;
-}
-
-export function cursorRule(): string {
-  return `---
-description: Use the Graft context graph in graft/ before exploring source
-alwaysApply: true
----
-${instructionBody()}
-`;
-}
-
-export function kiroSteering(): string {
-  return `---
-inclusion: always
----
-${instructionBody()}
-`;
-}
-
-export function windsurfRule(): string {
-  return `${instructionBody()}
-`;
 }

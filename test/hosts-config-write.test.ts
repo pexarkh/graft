@@ -52,8 +52,8 @@ test('isGraftEntry matches graft-owned entries and tolerates undefined', () => {
 
 test('writeOwned is idempotent: created, then unchanged', () => {
   const p = join(fresh(), 'shim.cjs');
-  assert.equal(writeOwned('x', p, 'hello').action, 'created');
-  assert.equal(writeOwned('x', p, 'hello').action, 'unchanged');
-  assert.equal(writeOwned('x', p, 'world').action, 'updated');
+  assert.equal(writeOwned(p, 'hello').action, 'created');
+  assert.equal(writeOwned(p, 'hello').action, 'unchanged');
+  assert.equal(writeOwned(p, 'world').action, 'updated');
   assert.equal(readFileSync(p, 'utf8'), 'world');
 });

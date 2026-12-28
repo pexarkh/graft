@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mergeGraftSettings } from '../src/claude/settings-merge.js';
 
 test('only the permission allowlist is written', () => {
-  assert.deepEqual(Object.keys(mergeGraftSettings({})), ['permissions']);
+  assert.deepEqual(Object.keys(mergeGraftSettings({})!), ['permissions']);
 });
 
 test('hooks, status line and footer links already in the file are left as they are', () => {
@@ -12,49 +12,41 @@ test('hooks, status line and footer links already in the file are left as they a
     hooks: { PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'mine.sh' }] }] },
     footerLinksRegexes: ['docs/.*'],
   };
-  const { permissions, ...rest } = mergeGraftSettings(existing);
+  const { permissions, ...rest } = mergeGraftSettings(existing)!;
   assert.ok(permissions);
   assert.deepEqual(rest, existing);
 });
 
-test('foreign top-level keys survive', () => {
-  const merged = mergeGraftSettings({ model: 'claude-sonnet-5', permissions: { allow: ['Bash(ls)'] } });
-  assert.equal(merged.model, 'claude-sonnet-5');
-  assert.deepEqual(merged.permissions.allow, ['Bash(ls)', 'Bash(graft:*)', 'Bash(npx graft:*)', 'Bash(graft-dev:*)', 'Bash(node dist/cli.js:*)']);
+const OURS = [
+  'Bash(graft ask:*)', 'Bash(graft grep:*)', 'Bash(graft callers:*)', 'Bash(graft skeleton:*)',
+  'Bash(graft map:*)', 'Bash(graft check:*)', 'Bash(graft stats:*)', 'Bash(graft status:*)', 'mcp__graft__*',
+];
+
+test('the allowlist covers read-only commands and the MCP tools, not the ones that write', () => {
+  const allow = mergeGraftSettings({})!.permissions.allow;
+  assert.deepEqual(allow, OURS);
+  assert.ok(!allow.some((e: string) => /build|init|uninstall|graft:\*/.test(e)));
 });
 
-test('fresh init adds the graft CLI allowlist', () => {
-  const merged = mergeGraftSettings({});
-  assert.deepEqual(merged.permissions.allow, ['Bash(graft:*)', 'Bash(npx graft:*)', 'Bash(graft-dev:*)', 'Bash(node dist/cli.js:*)']);
+test('foreign keys, rules and permission lists survive', () => {
+  const merged = mergeGraftSettings({ model: 'x', permissions: { allow: ['Bash(ls)'], deny: ['Bash(rm:*)'] } })!;
+  assert.equal(merged.model, 'x');
+  assert.deepEqual(merged.permissions, { allow: ['Bash(ls)', ...OURS], deny: ['Bash(rm:*)'] });
 });
 
-test('re-init does not duplicate allowlist entries', () => {
-  const once = mergeGraftSettings({});
-  const twice = mergeGraftSettings(once);
-  assert.deepEqual(twice.permissions.allow, ['Bash(graft:*)', 'Bash(npx graft:*)', 'Bash(graft-dev:*)', 'Bash(node dist/cli.js:*)']);
+test("older graft entries are replaced; the user's own graft rules stay", () => {
+  const merged = mergeGraftSettings({
+    permissions: { allow: ['Bash(graft:*)', 'Bash(npx graft:*)', 'Bash(graft-dev:*)', 'Bash(node dist/cli.js:*)', 'Bash(graft-mytool:*)', 'Bash(graft build:*)'] },
+  })!;
+  assert.deepEqual(merged.permissions.allow, ['Bash(graft-mytool:*)', 'Bash(graft build:*)', ...OURS]);
 });
 
-test('pre-existing unrelated allow entries are preserved and ours appended', () => {
-  const existing = { permissions: { allow: ['Bash(ls)', 'Bash(git:*)'] } };
-  const merged = mergeGraftSettings(existing);
-  assert.deepEqual(merged.permissions.allow, ['Bash(ls)', 'Bash(git:*)', 'Bash(graft:*)', 'Bash(npx graft:*)', 'Bash(graft-dev:*)', 'Bash(node dist/cli.js:*)']);
+test('merging twice changes nothing', () => {
+  const once = mergeGraftSettings({ permissions: { allow: ['Bash(ls)'] } })!;
+  assert.deepEqual(mergeGraftSettings(structuredClone(once)), once);
 });
 
-test('a partially-present allowlist gains only what it lacks, in order', () => {
-  const existing = { permissions: { allow: ['Bash(graft:*)'] } };
-  const merged = mergeGraftSettings(existing);
-  assert.deepEqual(merged.permissions.allow, ['Bash(graft:*)', 'Bash(npx graft:*)', 'Bash(graft-dev:*)', 'Bash(node dist/cli.js:*)']);
-});
-
-test('pre-existing allow entries are kept and only the missing ones appended', () => {
-  const existing = { permissions: { allow: ['Bash(graft:*)', 'Bash(npx graft:*)'] } };
-  const merged = mergeGraftSettings(existing);
-  assert.deepEqual(merged.permissions.allow, ['Bash(graft:*)', 'Bash(npx graft:*)', 'Bash(graft-dev:*)', 'Bash(node dist/cli.js:*)']);
-});
-
-test('permissions object with no allow key gets one added; other keys preserved', () => {
-  const existing = { permissions: { deny: ['Bash(rm:*)'] } };
-  const merged = mergeGraftSettings(existing);
-  assert.deepEqual(merged.permissions.deny, ['Bash(rm:*)']);
-  assert.deepEqual(merged.permissions.allow, ['Bash(graft:*)', 'Bash(npx graft:*)', 'Bash(graft-dev:*)', 'Bash(node dist/cli.js:*)']);
+test('a permissions value of the wrong shape is refused, not replaced', () => {
+  assert.equal(mergeGraftSettings({ permissions: 'all' }), null);
+  assert.equal(mergeGraftSettings({ permissions: { allow: 'Bash(ls)' } }), null);
 });

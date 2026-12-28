@@ -21,7 +21,7 @@ test('appends after existing content, separated by a blank line', () => {
   const f = join(fresh(), 'AGENTS.md');
   writeFileSync(f, '# My rules\n\nBe nice.\n');
   const r = upsertSection(f, 'graft body');
-  assert.equal(r.action, 'appended');
+  assert.equal(r.action, 'updated');
   const text = readFileSync(f, 'utf8');
   assert.ok(text.startsWith('# My rules\n\nBe nice.\n'));
   assert.match(text, /Be nice\.\n\n<!-- graft:start -->/);
@@ -31,7 +31,7 @@ test('replaces only the fenced region on re-run with new body', () => {
   const f = join(fresh(), 'AGENTS.md');
   writeFileSync(f, `above\n\n${fencedBlock('old body')}\nbelow\n`);
   const r = upsertSection(f, 'new body');
-  assert.equal(r.action, 'replaced');
+  assert.equal(r.action, 'updated');
   const text = readFileSync(f, 'utf8');
   assert.ok(text.includes('above'));
   assert.ok(text.includes('below'));
@@ -51,7 +51,7 @@ test('ignores inline marker mentions (marker must be alone on its line)', () => 
   const f = join(fresh(), 'AGENTS.md');
   writeFileSync(f, 'talking about `<!-- graft:start -->` in prose\n');
   const r = upsertSection(f, 'body');
-  assert.equal(r.action, 'appended');
+  assert.equal(r.action, 'updated');
   assert.equal(readFileSync(f, 'utf8').match(/^<!-- graft:start -->$/gm)!.length, 1);
 });
 
@@ -70,7 +70,7 @@ test('CRLF file: appending produces a block using CRLF line endings throughout',
   const f = join(fresh(), 'AGENTS.md');
   writeFileSync(f, '# My rules\r\n\r\nBe nice.\r\n');
   const r = upsertSection(f, 'graft body');
-  assert.equal(r.action, 'appended');
+  assert.equal(r.action, 'updated');
   const text = readFileSync(f, 'utf8');
   assert.ok(text.startsWith('# My rules\r\n\r\nBe nice.\r\n'));
   assert.ok(text.includes('graft body'));
@@ -83,7 +83,7 @@ test('CRLF file: replacing the block with surrounding content keeps CRLF through
   const block = fencedBlock('old body', '\r\n');
   writeFileSync(f, `above\r\n\r\n${block}\r\nbelow\r\n`);
   const r = upsertSection(f, 'new body');
-  assert.equal(r.action, 'replaced');
+  assert.equal(r.action, 'updated');
   const text = readFileSync(f, 'utf8');
   assert.ok(text.includes('above'));
   assert.ok(text.includes('below'));
@@ -97,7 +97,7 @@ test('CRLF file: replacing when the block IS the entire file keeps CRLF througho
   const block = fencedBlock('old body', '\r\n');
   writeFileSync(f, `${block}\r\n`);
   const r = upsertSection(f, 'new body');
-  assert.equal(r.action, 'replaced');
+  assert.equal(r.action, 'updated');
   const text = readFileSync(f, 'utf8');
   assert.ok(text.includes('new body'));
   assert.ok(!text.includes('old body'));

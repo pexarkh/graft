@@ -4,6 +4,7 @@
  */
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { dirname } from 'node:path';
+import type { ConfigWrite } from './config-write.js';
 
 export const START = '<!-- graft:start -->';
 export const END = '<!-- graft:end -->';
@@ -24,8 +25,6 @@ const BRAIN_MARKERS: Markers = { start: BRAIN_START, end: BRAIN_END };
 
 /** Every managed region graft may own in a user-owned file. */
 export const ALL_MARKERS: Markers[] = [GRAFT_MARKERS, BRAIN_MARKERS];
-
-export type UpsertAction = 'created' | 'appended' | 'replaced' | 'unchanged';
 
 type LineEnding = '\n' | '\r\n';
 
@@ -50,12 +49,12 @@ function markerLineIndex(lines: string[], marker: string, from = 0): number {
   return -1;
 }
 
-export function upsertSection(filePath: string, body: string, markers: Markers = GRAFT_MARKERS): { action: UpsertAction } {
+export function upsertSection(filePath: string, body: string, markers: Markers = GRAFT_MARKERS): ConfigWrite {
   if (!existsSync(filePath)) {
     const block = fencedBlock(body, '\n', markers);
     mkdirSync(dirname(filePath), { recursive: true });
     writeFileSync(filePath, `${block}\n`);
-    return { action: 'created' };
+    return { path: filePath, action: 'created' };
   }
   const text = readFileSync(filePath, 'utf8');
   const eol = detectEol(text);
@@ -70,15 +69,15 @@ export function upsertSection(filePath: string, body: string, markers: Markers =
   const e = s === -1 ? -1 : markerLineIndex(lines, markers.end, s + 1);
   if (s !== -1 && e !== -1) {
     const current = lines.slice(s, e + 1).join('\n');
-    if (current === fencedBlock(body, '\n', markers)) return { action: 'unchanged' };
+    if (current === fencedBlock(body, '\n', markers)) return { path: filePath, action: 'unchanged' };
     const block = fencedBlock(body, eol, markers);
     const next = [...lines.slice(0, s), ...block.split(eol), ...lines.slice(e + 1)];
     writeFileSync(filePath, next.join(eol));
-    return { action: 'replaced' };
+    return { path: filePath, action: 'updated' };
   }
   const block = fencedBlock(body, eol, markers);
   const doubleEol = eol + eol;
   const sep = text.endsWith(doubleEol) ? '' : text.endsWith(eol) ? eol : doubleEol;
   writeFileSync(filePath, `${text}${sep}${block}${eol}`);
-  return { action: 'appended' };
+  return { path: filePath, action: 'updated' };
 }

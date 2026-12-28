@@ -1,214 +1,163 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-
-// The MCP launch command is resolved from PATH at init time; pin it to the npx
-// form so these expectations are the same on every machine.
-process.env.GRAFT_MCP_NPX = '1';
-import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { runHostsInit } from '../src/hosts/init.js';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { delimiter, join } from 'node:path';
+import { runInit } from '../src/hosts/init.js';
+import { agentIds } from '../src/hosts/registry.js';
 import { toPosixPath } from '../src/util/paths.js';
 import { runCli, tmpRepo } from './helpers.js';
 
-function fresh(): string { return tmpRepo('hostsinit'); }
+const fresh = (): string => tmpRepo('init');
 
-test('writes only detected hosts by default', () => {
-  const home = fresh(); const repo = fresh();
-  mkdirSync(join(home, '.cursor'));
-  const r = runHostsInit(repo, { home });
-  assert.deepEqual(r.written.map((w) => w.id), ['cursor']);
-  const mdc = readFileSync(join(repo, '.cursor', 'rules', 'graft.mdc'), 'utf8');
-  assert.match(mdc, /alwaysApply: true/);
-  assert.ok(!existsSync(join(repo, 'AGENTS.md')));
-});
-
-test('explicit agents list overrides detection and flags unknown ids', () => {
-  const home = fresh(); const repo = fresh();
-  const r = runHostsInit(repo, { home, agents: ['gemini', 'nope'] });
-  assert.deepEqual(r.written.map((w) => w.id), ['gemini']);
-  assert.deepEqual(r.unknown, ['nope']);
-  assert.ok(readFileSync(join(repo, 'GEMINI.md'), 'utf8').includes('graft ask'));
-});
-
-test('all writes every host and re-run converges (idempotent)', () => {
-  const home = fresh(); const repo = fresh();
-  const first = runHostsInit(repo, { home, all: true });
-  assert.equal(first.written.length, 10);
-  const second = runHostsInit(repo, { home, all: true });
-  assert.ok(second.written.every((w) => w.action === 'unchanged'));
-  // `agents` and `antigravity` share AGENTS.md, but the fenced section is written once
-  const agents = readFileSync(join(repo, 'AGENTS.md'), 'utf8');
-  assert.equal(agents.match(/graft:start/g)!.length, 1);
-});
-
-test('preserves user content around the fenced section', () => {
-  const home = fresh(); const repo = fresh();
-  const target = join(repo, '.github', 'copilot-instructions.md');
-  mkdirSync(join(repo, '.github'), { recursive: true });
-  writeFileSync(target, '# House rules\n');
-  const r = runHostsInit(repo, { home });
-  assert.deepEqual(r.written.map((w) => w.id), ['copilot']);
-  const text = readFileSync(target, 'utf8');
-  assert.ok(text.startsWith('# House rules'));
-  assert.ok(text.includes('graft ask'));
-});
-
-test('CLI: graft init --agents gemini writes GEMINI.md and exits 0', () => {
-  const repo = fresh();
-  execFileSync(process.execPath, ['--import', 'tsx', 'src/cli.ts', 'init', repo, '--no-build', '--agents', 'gemini'], {
-    encoding: 'utf8',
-  });
-  assert.ok(readFileSync(join(repo, 'GEMINI.md'), 'utf8').includes('graft ask'));
-});
-
-test('CLI: unknown agent id exits non-zero', () => {
-  const repo = fresh();
-  assert.throws(() =>
-    execFileSync(process.execPath, ['--import', 'tsx', 'src/cli.ts', 'init', repo, '--no-build', '--agents', 'nope'], {
-      encoding: 'utf8', stdio: 'pipe',
-    }),
-  );
-});
-
-test('explicit empty agents list writes nothing, even when home has agent dirs (no fallback to detection)', () => {
-  const home = fresh(); const repo = fresh();
-  mkdirSync(join(home, '.cursor'));
-  const r = runHostsInit(repo, { home, agents: [] });
-  assert.deepEqual(r.written, []);
-  assert.ok(!existsSync(join(repo, '.cursor')));
-});
-
-test('CLI: --agents claude with --no-build writes .claude/ but no other-agent files', () => {
-  const repo = fresh();
-  execFileSync(process.execPath, ['--import', 'tsx', 'src/cli.ts', 'init', repo, '--no-build', '--agents', 'claude'], {
-    encoding: 'utf8',
-  });
-  assert.ok(existsSync(join(repo, '.claude')));
-  assert.ok(!existsSync(join(repo, 'AGENTS.md')));
-  assert.ok(!existsSync(join(repo, 'GEMINI.md')));
-  assert.ok(!existsSync(join(repo, '.cursor')));
-});
-
-test('CLI: --agents claude gemini nope exits non-zero and leaves repo untouched (validation before writes)', () => {
-  const repo = fresh();
-  assert.throws(() =>
-    execFileSync(
-      process.execPath,
-      ['--import', 'tsx', 'src/cli.ts', 'init', repo, '--no-build', '--agents', 'claude', 'gemini', 'nope'],
-      { encoding: 'utf8', stdio: 'pipe' },
-    ),
-  );
-  assert.ok(!existsSync(join(repo, '.claude')));
-  assert.ok(!existsSync(join(repo, 'GEMINI.md')));
-  assert.ok(!existsSync(join(repo, 'AGENTS.md')));
-});
-
-test('runHostsInit registers MCP configs for selected hosts', () => {
-  const home = fresh(); const repo = fresh();
-  const r = runHostsInit(repo, { home, agents: ['cursor'] });
-  assert.equal(r.mcp.length, 1);
-  // An absolute filesystem path, so it carries the platform separator — assert the
-  // shape, not the platform.
-  assert.match(toPosixPath(r.mcp[0].path), /\.cursor\/mcp\.json$/);
-  const cfg = JSON.parse(readFileSync(join(repo, '.cursor', 'mcp.json'), 'utf8'));
-  assert.equal(cfg.mcpServers.graft.command, 'npx');
-});
-
-test('mcp: false skips MCP registration', () => {
-  const home = fresh(); const repo = fresh();
-  const r = runHostsInit(repo, { home, agents: ['cursor'], mcp: false });
-  assert.deepEqual(r.mcp, []);
-  assert.ok(!existsSync(join(repo, '.cursor', 'mcp.json')));
-});
-
-test('CLI: --no-mcp writes the rule file but no MCP config', () => {
-  const repo = fresh();
-  execFileSync(process.execPath, ['--import', 'tsx', 'src/cli.ts', 'init', repo, '--no-build', '--agents', 'cursor', '--no-mcp'], { encoding: 'utf8' });
-  assert.ok(existsSync(join(repo, '.cursor', 'rules', 'graft.mdc')));
-  assert.ok(!existsSync(join(repo, '.cursor', 'mcp.json')));
-});
-
-test('agents writes AGENTS.md and the repo-local opencode config, and nothing in the home directory', () => {
-  const home = fresh(); const repo = fresh();
-  mkdirSync(join(home, '.codex'), { recursive: true });
-  mkdirSync(join(home, '.config', 'opencode'), { recursive: true });
-  const r = runHostsInit(repo, { home, agents: ['agents'] });
-
-  assert.deepEqual(r.written.map((w) => w.id), ['agents']);
-  assert.ok(existsSync(join(repo, 'AGENTS.md')));
-  assert.deepEqual(r.mcp.map((m) => m.id), ['opencode']);
-  assert.ok(existsSync(join(repo, 'opencode.json')));
-  assert.deepEqual(readdirSync(join(home, '.codex')), []);
-});
-
-// --- CLI: choosing what gets written ------------------------------------
-
-/**
- * Run `graft init` with a scratch home so tests never touch the real ~/.codex,
- * and return stderr. The child gets a pipe rather than a TTY, which is exactly
- * the non-interactive path we want to exercise.
- *
- * `runCli`'s `home` sets `USERPROFILE` as well as `HOME` — this used to set only
- * `HOME`, so on Windows the child read the *runner's* profile and reported
- * whichever agents it happened to have installed instead of the fixture's.
- */
-function cliStderr(repo: string, home: string, extra: string[] = []): string {
-  const res = runCli(['init', repo, '--no-build', ...extra], { home });
-  assert.equal(res.status, 0, res.describe());
-  return res.stderr ?? '';
+/** Every file under `dir`, relative and sorted. */
+function files(dir: string): string[] {
+  return readdirSync(dir, { recursive: true, encoding: 'utf8' })
+    .filter((f) => !statSync(join(dir, f)).isDirectory())
+    .map(toPosixPath)
+    .sort();
 }
 
-test('CLI: no flags and no TTY writes nothing and names the detected agents', () => {
-  const home = fresh(); const repo = fresh();
-  mkdirSync(join(home, '.cursor'));
-  const out = cliStderr(repo, home);
-  assert.match(out, /nothing written/);
-  assert.match(out, /detected: claude, cursor/);
-  assert.match(out, /graft init --agents claude cursor/);
+/** A PATH that starts with a folder holding a `graft` command. */
+function pathWithGraft(): string {
+  const bin = fresh();
+  for (const name of ['graft', 'graft.cmd']) {
+    writeFileSync(join(bin, name), '');
+    chmodSync(join(bin, name), 0o755);
+  }
+  return [bin, process.env.PATH].join(delimiter);
+}
+
+function init(repo: string, args: string[], env: NodeJS.ProcessEnv = { PATH: pathWithGraft() }) {
+  const home = fresh();
+  const r = runCli(['init', repo, ...args], { home, env });
+  assert.deepEqual(readdirSync(home), [], 'init must not write to the home directory');
+  return r;
+}
+
+const EXPECTED: Record<string, string[]> = {
+  claude: ['.claude/settings.json', '.claude/skills/graft/SKILL.md', '.mcp.json'],
+  codex: ['.codex/config.toml', 'AGENTS.md'],
+  gemini: ['.gemini/settings.json', 'GEMINI.md'],
+  antigravity: ['.agents/mcp_config.json', '.agents/skills/graft/SKILL.md', 'AGENTS.md'],
+};
+
+test('the supported agents are claude, codex, gemini and antigravity', () => {
+  assert.deepEqual(agentIds(), Object.keys(EXPECTED));
+});
+
+test('no agent named: lists the four, exits 1, writes nothing', () => {
+  const repo = fresh();
+  const r = init(repo, []);
+  assert.equal(r.status, 1, r.describe());
+  for (const id of agentIds()) assert.match(r.stderr, new RegExp(`^  ${id} `, 'm'));
+  assert.match(r.stderr, /graft init \. --agents claude/);
   assert.deepEqual(readdirSync(repo), []);
 });
 
-test('CLI: --dry-run prints the plan and writes nothing', () => {
-  const home = fresh(); const repo = fresh();
-  mkdirSync(join(home, '.codex'), { recursive: true });
-  const out = cliStderr(repo, home, ['--dry-run']);
-
-  assert.match(out, /would write — this repo:/);
-  // The plan prints display paths, which keep the platform separator.
-  assert.ok(out.includes(join('.claude', 'settings.json')), out);
-  assert.match(out, /AGENTS\.md/);
-  assert.doesNotMatch(out, /affects ALL repos:/);
-  assert.match(out, /nothing was written/);
-
+test('an unknown agent stops everything, even beside a valid one', () => {
+  const repo = fresh();
+  const r = init(repo, ['--agents', 'claude', 'nope']);
+  assert.equal(r.status, 1, r.describe());
+  assert.match(r.stderr, /unknown agent: nope/);
   assert.deepEqual(readdirSync(repo), []);
-  assert.ok(!existsSync(join(home, '.codex', 'hooks.json')));
 });
 
-test('CLI: --yes wires every detected agent (the pre-0.8 default)', () => {
-  const home = fresh(); const repo = fresh();
-  mkdirSync(join(home, '.cursor'));
-  cliStderr(repo, home, ['--yes']);
-  assert.ok(existsSync(join(repo, '.claude', 'settings.json')));
-  assert.ok(existsSync(join(repo, '.cursor', 'rules', 'graft.mdc')));
-  // gemini was never installed in this scratch home, so it is not wired.
-  assert.ok(!existsSync(join(repo, 'GEMINI.md')));
+test('no graft command on PATH: exits 1 and writes nothing, unless --no-mcp', () => {
+  const repo = fresh();
+  const r = init(repo, ['--agents', 'claude'], { PATH: fresh() });
+  assert.equal(r.status, 1, r.describe());
+  assert.match(r.stderr, /no `graft` command on your PATH/);
+  assert.deepEqual(readdirSync(repo), []);
+
+  const skipped = init(repo, ['--agents', 'claude', '--no-mcp'], { PATH: fresh() });
+  assert.equal(skipped.status, 0, skipped.describe());
+  assert.deepEqual(files(repo), ['.claude/settings.json', '.claude/skills/graft/SKILL.md']);
 });
 
-test('CLI: the graph build is attempted even when claude is not selected', () => {
-  const home = fresh(); const repo = fresh();
-  mkdirSync(join(home, '.cursor'));
-  // Regression: the build used to sit inside `if (wantClaude)`, so picking only
-  // cursor wired .cursor/ and never built the graph its rule file points at.
-  const out = cliStderr(repo, home, ['--agents', 'cursor']);
-  assert.match(out, /(built the graph|graph built|skipped graph build|skipped the graph build)/);
+for (const [id, expected] of Object.entries(EXPECTED)) {
+  test(`--agents ${id} writes exactly its files, and a second run changes nothing`, () => {
+    const repo = fresh();
+    const r = init(repo, ['--agents', id]);
+    assert.equal(r.status, 0, r.describe());
+    assert.deepEqual(files(repo), expected);
+    assert.match(r.stderr, /next: run graft build/);
+
+    const before = expected.map((f) => readFileSync(join(repo, f), 'utf8'));
+    assert.deepEqual(runInit(repo, [id]).map((w) => w.action), expected.map(() => 'unchanged'));
+    assert.deepEqual(expected.map((f) => readFileSync(join(repo, f), 'utf8')), before);
+  });
+}
+
+test('codex: init says the project has to be trusted', () => {
+  assert.match(init(fresh(), ['--agents', 'codex']).stderr, /trusted/);
 });
 
-test('CLI: --dry-run respects an explicit --agents list', () => {
-  const home = fresh(); const repo = fresh();
-  mkdirSync(join(home, '.codex'), { recursive: true });
-  const out = cliStderr(repo, home, ['--agents', 'adal', '--dry-run']);
-  assert.ok(out.includes(join('.adal', 'skills', 'graft', 'SKILL.md')), out);
-  assert.doesNotMatch(out, /AGENTS\.md/);
-  assert.doesNotMatch(out, /affects ALL repos/);
+test('--dry-run prints the files and writes nothing', () => {
+  const repo = fresh();
+  const r = init(repo, ['--agents', 'claude', 'codex', '--dry-run']);
+  assert.equal(r.status, 0, r.describe());
+  for (const f of [...EXPECTED.claude, ...EXPECTED.codex]) assert.ok(toPosixPath(r.stderr).includes(`  ${f}\n`), f);
+  assert.deepEqual(readdirSync(repo), []);
+});
+
+test("naming one agent leaves another agent's files alone", () => {
+  const repo = fresh();
+  runInit(repo, ['claude', 'gemini']);
+  const gemini = readFileSync(join(repo, 'GEMINI.md'), 'utf8');
+  runInit(repo, ['codex']);
+  assert.equal(readFileSync(join(repo, 'GEMINI.md'), 'utf8'), gemini);
+  assert.ok(existsSync(join(repo, '.claude', 'skills', 'graft', 'SKILL.md')));
+});
+
+test('agents that share AGENTS.md get one block in it, beside the text the user wrote', () => {
+  const repo = fresh();
+  writeFileSync(join(repo, 'AGENTS.md'), '# House rules\n');
+  runInit(repo, ['codex', 'antigravity']);
+  const text = readFileSync(join(repo, 'AGENTS.md'), 'utf8');
+  assert.ok(text.startsWith('# House rules\n'));
+  assert.equal(text.match(/graft:start/g)!.length, 1);
+});
+
+test('init leaves hooks and the status line in settings.json as they are', () => {
+  const repo = fresh();
+  const mine = { model: 'x', statusLine: { command: 'mine' }, hooks: { Stop: [{ hooks: [{ command: 'mine.sh' }] }] } };
+  mkdirSync(join(repo, '.claude'));
+  writeFileSync(join(repo, '.claude', 'settings.json'), JSON.stringify(mine));
+  runInit(repo, ['claude']);
+  const { permissions, ...rest } = JSON.parse(readFileSync(join(repo, '.claude', 'settings.json'), 'utf8'));
+  assert.ok(permissions.allow.length > 0);
+  assert.deepEqual(rest, mine);
+});
+
+test('a settings file that does not parse is left alone and reported', () => {
+  const repo = fresh();
+  mkdirSync(join(repo, '.claude'));
+  writeFileSync(join(repo, '.claude', 'settings.json'), '{ "model": "x", // comment\n}');
+  const r = init(repo, ['--agents', 'claude']);
+  assert.equal(r.status, 1, r.describe());
+  assert.match(toPosixPath(r.stderr), /⚠ \.claude\/settings\.json/);
+  assert.equal(readFileSync(join(repo, '.claude', 'settings.json'), 'utf8'), '{ "model": "x", // comment\n}');
+  assert.ok(existsSync(join(repo, '.mcp.json')), 'the other files are still written');
+});
+
+test('a symlinked settings file stays a symlink; its target is updated', { skip: process.platform === 'win32' }, () => {
+  const repo = fresh(); const dotfiles = fresh();
+  writeFileSync(join(dotfiles, 'settings.json'), '{"model":"x"}');
+  mkdirSync(join(repo, '.claude'));
+  symlinkSync(join(dotfiles, 'settings.json'), join(repo, '.claude', 'settings.json'));
+  runInit(repo, ['claude']);
+  assert.ok(lstatSync(join(repo, '.claude', 'settings.json')).isSymbolicLink());
+  const target = JSON.parse(readFileSync(join(dotfiles, 'settings.json'), 'utf8'));
+  assert.equal(target.model, 'x');
+  assert.ok(target.permissions.allow.includes('mcp__graft__*'));
+});
+
+test('removed flags are errors, not silent no-ops', () => {
+  const repo = fresh();
+  for (const flag of ['--no-build', '--no-global', '--no-agents', '--all-agents', '--list-agents', '--no-hooks', '--no-statusline', '--yes', '--trail', '--verbose']) {
+    const r = runCli(['init', repo, '--agents', 'claude', flag], { home: fresh() });
+    assert.equal(r.status, 1, `${flag}: ${r.describe()}`);
+    assert.match(r.stderr, /unknown option/, flag);
+  }
+  assert.deepEqual(readdirSync(repo), []);
 });

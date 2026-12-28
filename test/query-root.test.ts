@@ -1,12 +1,4 @@
-/**
- * Workspace `init` fan-out + the subdirectory root walk, end to end.
- *
- * The gap both close: with two sibling repos under one parent, `graft init
- * <parent>` wired only the parent. But an agent session opens at a REPO root and
- * reads `.claude/` from its own cwd, so every child was left with no skill, no
- * hooks and no MCP — graft was invisible exactly where the work happens. And a
- * session opened one level deeper (`<child>/src`) found no `graft/` at all.
- */
+/** Which graph a query answers from when it is run below, or at, a graft root. */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -43,47 +35,6 @@ function cliIn(cwd: string, args: string[], home: string) {
     env: homeEnv(home),
   });
 }
-
-test("init at a workspace parent wires every child repo, not just the parent", () => {
-  const parent = workspace("init-ws");
-  const home = tmpRepo("init-ws-home");
-
-  const r = runCli(["init", parent, "--agents", "claude", "--no-build"], { home });
-  assert.equal(r.status, 0, r.describe());
-
-  for (const dir of [parent, join(parent, "assign"), join(parent, "app.nanonets")]) {
-    assert.ok(existsSync(join(dir, ".claude", "settings.json")), `${dir} settings.json`);
-    assert.ok(existsSync(join(dir, ".claude", "skills", "graft", "SKILL.md")), `${dir} skill`);
-    const mcp = JSON.parse(readFileSync(join(dir, ".mcp.json"), "utf8"));
-    assert.ok(mcp.mcpServers?.graft, `${dir} .mcp.json registers graft`);
-  }
-  assert.match(r.stderr, /workspace: wiring/, "must say it fanned out");
-});
-
-test("a plain repo is untouched by the fan-out — no child wiring, no workspace claims", () => {
-  const repo = tmpRepo("init-plain");
-  mkdirSync(join(repo, ".git"), { recursive: true });
-  mkdirSync(join(repo, "sub", ".git"), { recursive: true }); // a nested repo, but the parent has its OWN .git
-  const home = tmpRepo("init-plain-home");
-
-  const r = runCli(["init", repo, "--agents", "claude", "--no-build"], { home });
-  assert.equal(r.status, 0, r.describe());
-  assert.ok(existsSync(join(repo, ".claude", "settings.json")));
-  assert.ok(!existsSync(join(repo, "sub", ".claude")), "a submodule-shaped child must not be wired");
-  assert.doesNotMatch(r.stderr, /workspace: wiring/);
-});
-
-test("--dry-run lists the child repos' writes and writes nothing", () => {
-  const parent = workspace("init-ws-dry");
-  const home = tmpRepo("init-ws-dry-home");
-
-  const r = runCli(["init", parent, "--agents", "claude", "--dry-run"], { home });
-  assert.equal(r.status, 0, r.describe());
-  assert.match(r.stderr, /assign\/ \(workspace child\)/);
-  assert.match(r.stderr, /app\.nanonets\/ \(workspace child\)/);
-  assert.ok(!existsSync(join(parent, ".claude")), "--dry-run must not write");
-  assert.ok(!existsSync(join(parent, "assign", ".claude")), "--dry-run must not write to children");
-});
 
 test("a query from a subdirectory answers from the repo's graph one level up", () => {
   const parent = workspace("walk-e2e");

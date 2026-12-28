@@ -1,74 +1,58 @@
 /**
- * Multi-host init: write each selected host's instruction file.
- * Selection = explicit ids > all > detected. Claude Code is handled
- * separately by src/claude/init.ts (allowlist + skill + MCP).
+ * `graft init`: write the files the named agents need, inside one directory.
+ *
+ * It only adds. Files of agents that were not named are left alone, and nothing
+ * is ever written outside the directory; `uninstall` is what removes things.
  */
-import { statSync, writeFileSync, readFileSync, mkdirSync, existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { homedir } from 'node:os';
-import { HOSTS, detectHosts, type DetectProbe, type HostTarget } from './registry.js';
+import { join } from 'node:path';
+import { mergeGraftSettings } from '../claude/settings-merge.js';
+import { skillTemplate } from '../claude/skill-template.js';
+import { readJsonObject, writeOwned, type ConfigWrite } from './config-write.js';
+import { instructionBody } from './instructions.js';
+import { mergeJsonKey, SERVER_ENTRY, upsertMcpToml } from './mcp-config.js';
+import { AGENTS, type AgentFile } from './registry.js';
 import { upsertSection } from './sections.js';
-import { registerMcpConfigs, type McpWrite } from './mcp-config.js';
 
-export interface HostsInitResult {
-  written: { id: string; path: string; action: string }[];
-  skipped: string[];
-  unknown: string[];
-  mcp: McpWrite[];
+export interface InitOptions {
+  /** false → skip the MCP server entries. */
+  mcp?: boolean;
 }
 
-function probeFor(home: string, repo: string): DetectProbe {
-  return {
-    home, repo,
-    dirExists: (p) => { try { return statSync(p).isDirectory(); } catch { return false; } },
-  };
-}
-
-function writeOwned(path: string, content: string): string {
-  if (existsSync(path) && readFileSync(path, 'utf8') === content) return 'unchanged';
-  mkdirSync(dirname(path), { recursive: true });
-  const existed = existsSync(path);
-  writeFileSync(path, content);
-  return existed ? 'replaced' : 'created';
-}
-
-export function runHostsInit(
-  repo: string,
-  opts: {
-    agents?: string[];
-    all?: boolean;
-    home?: string;
-    mcp?: boolean;
-  } = {},
-): HostsInitResult {
-  const home = opts.home ?? homedir();
-  const probe = probeFor(home, repo);
-
-  let selected: HostTarget[];
-  let unknown: string[] = [];
-  if (opts.agents !== undefined) {
-    const byId = new Map(HOSTS.map((h) => [h.id, h]));
-    selected = opts.agents.flatMap((id) => byId.get(id) ?? []);
-    unknown = opts.agents.filter((id) => !byId.has(id));
-  } else if (opts.all) {
-    selected = HOSTS;
-  } else {
-    selected = detectHosts(probe);
+/** The files `init` would write for these agents, each path once. */
+export function initTargets(ids: string[], opts: InitOptions = {}): AgentFile[] {
+  const byPath = new Map<string, AgentFile>();
+  for (const agent of AGENTS) {
+    if (!ids.includes(agent.id)) continue;
+    for (const f of agent.files) {
+      if (opts.mcp === false && f.kind.startsWith('mcp-')) continue;
+      byPath.set(f.relPath, f);
+    }
   }
+  return [...byPath.values()];
+}
 
-  const written: HostsInitResult['written'] = [];
-  for (const host of selected) {
-    const path = join(repo, host.relPath);
-    const action =
-      host.kind === 'owned'
-        ? writeOwned(path, host.content())
-        : upsertSection(path, host.content()).action;
-    written.push({ id: host.id, path, action });
+function mergeAllowlist(path: string): ConfigWrite {
+  const loaded = readJsonObject(path);
+  if (loaded === 'unparseable') return { path, action: 'skipped-unparseable' };
+  const merged = mergeGraftSettings(loaded.root);
+  if (merged === null) return { path, action: 'skipped-unparseable' };
+  if (JSON.stringify(merged) === JSON.stringify(loaded.root)) return { path, action: 'unchanged' };
+  writeOwned(path, `${JSON.stringify(merged, null, 2)}\n`);
+  return { path, action: loaded.existed ? 'updated' : 'created' };
+}
+
+function writeTarget(repo: string, file: AgentFile): ConfigWrite {
+  const path = join(repo, file.relPath);
+  switch (file.kind) {
+    case 'skill': return writeOwned(path, skillTemplate());
+    case 'section': return upsertSection(path, instructionBody());
+    case 'mcp-json': return mergeJsonKey(path, 'mcpServers', SERVER_ENTRY);
+    case 'mcp-toml': return upsertMcpToml(path);
+    case 'allowlist': return mergeAllowlist(path);
   }
-  const skipped = HOSTS.filter((h) => !selected.includes(h)).map((h) => h.id);
-  const mcp =
-    opts.mcp === false
-      ? []
-      : registerMcpConfigs(repo, selected.map((h) => h.id), { home });
-  return { written, skipped, unknown, mcp };
+}
+
+/** Write every target and report what happened to each. */
+export function runInit(repo: string, ids: string[], opts: InitOptions = {}): ConfigWrite[] {
+  return initTargets(ids, opts).map((f) => writeTarget(repo, f));
 }

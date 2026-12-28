@@ -1,18 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-// Pin the MCP launch form so expectations don't depend on whether the machine
-// running the tests happens to have graft on PATH.
-process.env.GRAFT_MCP_NPX = '1';
-
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, readFileSync, existsSync, lstatSync, statSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { planRetract, runRetract, changed } from '../src/hosts/retract.js';
-import { runInit } from '../src/claude/init.js';
-import { runHostsInit } from '../src/hosts/init.js';
-import { registerMcpConfigs } from '../src/hosts/mcp-config.js';
-import { mergeGraftSettings } from '../src/claude/settings-merge.js';
+import { runInit } from '../src/hosts/init.js';
+import { agentIds } from '../src/hosts/registry.js';
+import { runCli } from './helpers.js';
 
 function fresh(): string {
   return mkdtempSync(join(tmpdir(), 'graft-retract-'));
@@ -170,21 +165,48 @@ test('a statusline the user actually wrote is left alone', () => {
 
 test('graft/ and its ignore entries go, and the user\'s ignores stay', () => {
   const d = fresh();
-  mkdirSync(join(d, 'graft'), { recursive: true });
-  writeFileSync(join(d, 'graft', 'INDEX.md'), '# index\n');
+  write(d, join('graft', '.graph', 'wiring.json'), '{}');
   const gitignore = write(d, '.gitignore', 'node_modules/\ndist/\n\n# graft\'s local graph cache — regenerable, not committed (run `graft build`).\n/graft/\n');
   runRetract(d, { apply: true, global: false });
   assert.ok(!existsSync(join(d, 'graft')));
   assert.equal(readFileSync(gitignore, 'utf8'), 'node_modules/\ndist/\n');
 });
 
-test('--keep-cache leaves graft/ and .gitignore untouched', () => {
+test('ignore files keep the user\'s own spacing, and their own comments about graft', () => {
   const d = fresh();
-  mkdirSync(join(d, 'graft'), { recursive: true });
-  const gitignore = write(d, '.gitignore', '/graft/\n');
-  runRetract(d, { apply: true, global: false, cache: false });
-  assert.ok(existsSync(join(d, 'graft')), 'cache kept');
-  assert.equal(readFileSync(gitignore, 'utf8'), '/graft/\n');
+  const own = 'a\n\n\n\nb\n# we keep graft out of CI\n';
+  const gitignore = write(d, '.gitignore', own);
+  assert.equal(byPath(runRetract(d, { global: false })).get(gitignore), 'absent');
+  writeFileSync(gitignore, `${own}\n/graft/\n`);
+  runRetract(d, { global: false });
+  assert.equal(readFileSync(gitignore, 'utf8'), own);
+});
+
+test('a folder named graft that holds no graph is the user\'s, and stays', () => {
+  const d = fresh();
+  const own = write(d, join('graft', 'notes.txt'), 'mine\n');
+  runRetract(d, { global: false });
+  assert.ok(existsSync(own));
+});
+
+test('--keep-cache keeps the graph and build options, and still cleans the ignore files and old hook data', () => {
+  const d = fresh();
+  const kept = [
+    write(d, join('graft', '.graph', 'wiring.json'), '{}'),
+    write(d, join('graft', '.cache', 'ask-index.json'), '{}'),
+    write(d, join('graft', 'INDEX.md'), '# index\n'),
+    write(d, join('.graft', 'config.json'), '{}'),
+  ];
+  const gone = [
+    write(d, join('graft', '.cache', 'wiring-stamp.json'), '{}'),
+    write(d, join('graft', '.cache', 'stats.json'), '{}'),
+    write(d, join('graft', '.cache', 'session', 'a.json'), '{}'),
+    write(d, '.gitignore', '/graft/\n'),
+    write(d, '.ignore', '!graft/\ngraft/.cache/\ngraft/.graph/\n'),
+  ];
+  runRetract(d, { global: false, cache: false });
+  for (const p of kept) assert.ok(existsSync(p), `${p} should be kept`);
+  for (const p of gone) assert.ok(!existsSync(p), `${p} should be gone`);
 });
 
 // --------------------------------------------------------------------------
@@ -206,39 +228,11 @@ test('planRetract is pure — it reports without touching anything', () => {
 
 test('a full init is fully retractable, and retraction is idempotent', () => {
   const d = fresh();
-  runInit(d, { build: false });
-  runHostsInit(d, { agents: ['cursor', 'agents'], home: d });
-  // Older versions also wrote these; init no longer does, uninstall still removes them.
-  write(d, join('.claude', 'helpers', 'graft-statusline.cjs'), 'shim\n');
-  write(d, join('.claude', 'helpers', 'graft-hooks.cjs'), 'shim\n');
-
-  const first = changed(runRetract(d, { apply: true, global: false }));
-  assert.ok(first.length > 0, 'init left something to retract');
-
-  // Everything init wrote for those hosts is gone.
-  for (const rel of [
-    join('.claude', 'settings.json'),
-    join('.claude', 'helpers', 'graft-statusline.cjs'),
-    join('.claude', 'helpers', 'graft-hooks.cjs'),
-    join('.claude', 'skills', 'graft', 'SKILL.md'),
-    join('.cursor', 'rules', 'graft.mdc'),
-    '.mcp.json',
-  ]) {
-    assert.ok(!existsSync(join(d, rel)), `${rel} should be gone`);
-  }
-
-  // A second sweep finds nothing — no residue, no double-removal.
-  const second = changed(runRetract(d, { apply: true, global: false }));
-  assert.deepEqual(second, [], `second sweep should be a no-op, got ${JSON.stringify(second)}`);
-});
-
-test('exclude spares the hosts init is about to rewrite', () => {
-  const d = fresh();
-  const cursor = write(d, join('.cursor', 'rules', 'graft.mdc'), 'cursor\n');
-  const kiro = write(d, join('.kiro', 'steering', 'graft.md'), 'kiro\n');
-  runRetract(d, { apply: true, global: false, exclude: ['cursor'] });
-  assert.ok(existsSync(cursor), 'selected host kept');
-  assert.ok(!existsSync(kiro), 'unselected host retracted');
+  runInit(d, agentIds());
+  assert.ok(readdirSync(d).length > 0);
+  runRetract(d, { global: false });
+  assert.deepEqual(readdirSync(d), []);
+  assert.deepEqual(changed(runRetract(d, { global: false })), [], 'a second sweep finds nothing');
 });
 
 test('--no-global never reaches outside the repo', () => {
@@ -278,54 +272,156 @@ test('emptied directories are pruned, not left hollow', () => {
 });
 
 // --------------------------------------------------------------------------
-// the two append-only writers, now converging
+// everything version 0.21.1 wrote
 // --------------------------------------------------------------------------
 
-test('a stale [mcp_servers.graft] is replaced, not skipped', () => {
-  const d = fresh();
-  const cfg = write(d, join('.grok', 'config.toml'),
-    '[mcp_servers.keepme]\ncommand = "y"\n\n[mcp_servers.graft]\ncommand = "OLD-BINARY"\nargs = ["stale"]\n');
-  const [w] = registerMcpConfigs(d, ['grok'], { home: d });
+/** All files below `dir`, relative, with `/`. */
+function tree(dir: string): string[] {
+  return readdirSync(dir, { recursive: true, encoding: 'utf8' })
+    .filter((f) => !statSync(join(dir, f)).isDirectory())
+    .map((f) => f.replace(/\\/g, '/'))
+    .sort();
+}
 
-  assert.equal(w.action, 'updated', 'an existing section used to freeze the launch command');
-  const text = readFileSync(cfg, 'utf8');
-  assert.ok(!text.includes('OLD-BINARY'), 'stale command gone');
-  assert.ok(text.includes('[mcp_servers.keepme]'), 'foreign table preserved');
-  assert.equal((text.match(/\[mcp_servers\.graft\]/g) ?? []).length, 1, 'exactly one graft section');
-
-  // Second run is a no-op, not a churn.
-  assert.equal(registerMcpConfigs(d, ['grok'], { home: d })[0].action, 'unchanged');
-  assert.equal(readFileSync(cfg, 'utf8'), text, 'byte-identical on re-run');
-});
-
-test('a renamed allowlist entry is dropped; the user\'s own rules stay', () => {
-  const merged = mergeGraftSettings({
-    permissions: { allow: ['Bash(graft-dev:*)', 'Bash(ls:*)', 'Bash(graft-mytool:*)'] },
+/**
+ * Every file graft 0.21.1 wrote for `init --all-agents` and `build`, taken from a
+ * real run of that version, with a user's own settings mixed in where `mine` is set.
+ */
+function oldInstall(repo: string, home: string, mine: boolean): void {
+  const json = (dir: string, rel: string, value: object): string => write(dir, rel, `${JSON.stringify(value, null, 2)}\n`);
+  const hook = (shim: string, sub: string) => ({ type: 'command', command: `node "${shim}" ${sub}`, timeout: 8000 });
+  const claudeHooks = (shim: string) => ({
+    // One block holding both a user's command and graft's.
+    PostToolUse: [{ matcher: 'Write|Edit', hooks: [...(mine ? [{ type: 'command', command: 'my-lint.sh' }] : []), hook(shim, 'post-edit')] }],
+    UserPromptSubmit: [{ hooks: [hook(shim, 'prompt')] }],
+    SessionStart: [{ hooks: [hook(shim, 'session-start')] }],
+    Stop: [{ hooks: [hook(shim, 'stop')] }],
   });
-  const allow: string[] = merged.permissions.allow;
-  assert.ok(allow.includes('Bash(ls:*)'), 'unrelated rule kept');
-  assert.ok(allow.includes('Bash(graft-mytool:*)'), 'the user\'s own graft-prefixed rule kept');
-  assert.equal(allow.filter((a) => a === 'Bash(graft-dev:*)').length, 1, 'no duplicate of graft\'s own entry');
+  const server = { command: 'graft', args: ['mcp'] };
+  const servers = { mcpServers: { ...(mine ? { mine: { command: 'mine' } } : {}), graft: server } };
+  const toml = `${mine ? '[mcp_servers.mine]\ncommand = "mine"\n\n' : ''}[mcp_servers.graft]\ncommand = "graft"\nargs = ["mcp"]\n`;
+  const section = `${mine ? '# Mine\n\n' : ''}${BLOCK}\n`;
+  const statusLine = { type: 'command', command: 'node "${CLAUDE_PROJECT_DIR:-.}/.claude/helpers/graft-statusline.cjs"' };
+
+  json(repo, '.claude/settings.json', {
+    ...(mine ? { model: 'mine' } : {}),
+    statusLine,
+    subagentStatusLine: statusLine,
+    hooks: claudeHooks('${CLAUDE_PROJECT_DIR:-.}/.claude/helpers/graft-hooks.cjs'),
+    footerLinksRegexes: ['graft/[\\w./-]+\\.md'],
+    permissions: { allow: [...(mine ? ['Bash(ls:*)'] : []), 'Bash(graft:*)', 'Bash(npx graft:*)', 'Bash(graft-dev:*)', 'Bash(node dist/cli.js:*)'] },
+  });
+  for (const rel of ['.mcp.json', '.cursor/mcp.json', '.gemini/settings.json', '.kiro/settings/mcp.json']) json(repo, rel, servers);
+  json(repo, 'opencode.json', { mcp: { ...(mine ? { mine: {} } : {}), graft: { type: 'local', command: ['graft', 'mcp'], enabled: true } } });
+  const cursorShim = join(repo, '.cursor', 'hooks', 'graft-hooks.cjs');
+  json(repo, '.cursor/hooks.json', {
+    version: 1,
+    hooks: {
+      postToolUse: [...(mine ? [{ command: 'mine.sh' }] : []), { matcher: 'Read|Grep', command: `node "${cursorShim}" cursor-post-tool` }],
+      afterMCPExecution: [{ command: `node "${cursorShim}" cursor-mcp` }],
+      sessionEnd: [{ command: `node "${cursorShim}" cursor-session-end` }],
+    },
+  });
+  write(repo, '.grok/config.toml', toml);
+  for (const rel of ['AGENTS.md', 'GEMINI.md', '.github/copilot-instructions.md']) write(repo, rel, section);
+  for (const rel of [
+    '.claude/helpers/graft-hooks.cjs', '.claude/helpers/graft-statusline.cjs', '.claude/skills/graft/SKILL.md',
+    '.adal/skills/graft/SKILL.md', '.cursor/rules/graft.mdc', '.cursor/hooks/graft-hooks.cjs', '.grok/skills/graft/SKILL.md',
+    '.kiro/steering/graft.md', '.windsurf/rules/graft.md', '.graft/config.json',
+    'graft/.cache/ask-index.json', 'graft/.cache/wiring-stamp.json', 'graft/.graph/wiring.json', 'graft/INDEX.md', 'graft/src/math.md',
+  ]) write(repo, rel, 'graft\n');
+  write(repo, '.gitignore', `${mine ? 'node_modules/\n\n' : ''}# graft's local repository settings — not committed.\n/.graft/\n\n# graft's local graph cache — regenerable, not committed (run \`graft build\`).\n/graft/\n`);
+  write(repo, '.ignore', `${mine ? '*.snap\n\n' : ''}# graft's cards are gitignored but should stay greppable: ripgrep reads\n# .ignore before .gitignore, so this re-admits the tree to search only.\n!graft/\ngraft/.cache/\ngraft/.graph/\n`);
+
+  const homeShim = join(home, '.claude', 'helpers', 'graft-hooks.cjs');
+  json(home, '.claude/settings.json', { ...(mine ? { theme: 'mine' } : {}), hooks: claudeHooks(homeShim) });
+  json(home, '.claude.json', { ...(mine ? { userID: 'mine' } : {}), ...servers });
+  json(home, '.codex/hooks.json', { hooks: claudeHooks(join(home, '.codex', 'hooks', 'graft', 'graft-hooks.cjs')) });
+  write(home, '.codex/config.toml', toml);
+  json(home, '.gemini/config/mcp_config.json', servers);
+  for (const rel of [
+    // The last two are there when the home directory itself was once set up as a repo.
+    '.claude/helpers/graft-hooks.cjs', '.codex/hooks/graft/graft-hooks.cjs', '.gemini/skills/graft/SKILL.md',
+    '.graft/update-check.json', '.graft/telemetry.json', '.graft/telemetry-queue.ndjson',
+    '.claude/helpers/graft-statusline.cjs', '.claude/skills/graft/SKILL.md',
+  ]) write(home, rel, 'graft\n');
+}
+
+test('uninstall removes every file version 0.21.1 wrote', () => {
+  const repo = fresh(); const home = fresh();
+  oldInstall(repo, home, false);
+  runRetract(repo, { home });
+  assert.deepEqual(readdirSync(repo), []);
+  assert.deepEqual(readdirSync(home), []);
 });
 
-test('mergeGraftSettings stays idempotent over repeated runs', () => {
-  const once = mergeGraftSettings({});
-  const twice = mergeGraftSettings(structuredClone(once));
-  assert.deepEqual(twice, once, 'a re-init must not grow the file');
+test("uninstall keeps everything of the user's in those files, down to one command in a shared hook block", () => {
+  const repo = fresh(); const home = fresh();
+  oldInstall(repo, home, true);
+  runRetract(repo, { home });
+
+  assert.deepEqual(tree(repo), [
+    '.claude/settings.json', '.cursor/hooks.json', '.cursor/mcp.json', '.gemini/settings.json', '.github/copilot-instructions.md',
+    '.gitignore', '.grok/config.toml', '.ignore', '.kiro/settings/mcp.json', '.mcp.json', 'AGENTS.md', 'GEMINI.md', 'opencode.json',
+  ]);
+  assert.deepEqual(tree(home), ['.claude.json', '.claude/settings.json', '.codex/config.toml', '.codex/hooks.json', '.gemini/config/mcp_config.json']);
+  for (const [dir, files] of [[repo, tree(repo)], [home, tree(home)]] as const) {
+    for (const f of files) assert.doesNotMatch(readFileSync(join(dir, f), 'utf8'), /graft/i, f);
+  }
+
+  const lint = { PostToolUse: [{ matcher: 'Write|Edit', hooks: [{ type: 'command', command: 'my-lint.sh' }] }] };
+  const read = (dir: string, rel: string) => JSON.parse(readFileSync(join(dir, rel), 'utf8'));
+  assert.deepEqual(read(repo, '.claude/settings.json'), { model: 'mine', hooks: lint, permissions: { allow: ['Bash(ls:*)'] } });
+  assert.deepEqual(read(home, '.claude/settings.json'), { theme: 'mine', hooks: lint });
+  assert.deepEqual(read(home, '.claude.json'), { userID: 'mine', mcpServers: { mine: { command: 'mine' } } });
+  assert.deepEqual(read(repo, '.cursor/hooks.json'), { version: 1, hooks: { postToolUse: [{ command: 'mine.sh' }] } });
+  assert.equal(readFileSync(join(repo, 'AGENTS.md'), 'utf8'), '# Mine\n');
+  assert.equal(readFileSync(join(repo, '.gitignore'), 'utf8'), 'node_modules/\n');
+  assert.equal(readFileSync(join(repo, '.ignore'), 'utf8'), '*.snap\n');
+  assert.equal(readFileSync(join(home, '.codex/config.toml'), 'utf8'), '[mcp_servers.mine]\ncommand = "mine"\n');
 });
 
-test('a shared AGENTS.md is spared when any host that writes it is kept', () => {
-  const d = fresh();
-  // Three registry hosts name AGENTS.md: agents, hermes, antigravity.
-  const agents = write(d, 'AGENTS.md', `# Notes\n\n${BLOCK}\n`);
-  runRetract(d, { apply: true, global: false, exclude: ['agents'] });
-  assert.ok(readFileSync(agents, 'utf8').includes('graft:start'),
-    'hermes/antigravity must not strip the block that the kept `agents` host owns');
+test('uninstalling the home directory itself reports each file once and leaves nothing', () => {
+  const home = fresh();
+  oldInstall(home, home, false);
+  const paths = runRetract(home, { home }).map((r) => r.path);
+  assert.equal(new Set(paths).size, paths.length);
+  assert.deepEqual(readdirSync(home), []);
 });
 
-test('hosts sharing one path produce a single retraction, not one each', () => {
-  const d = fresh();
-  const agents = write(d, 'AGENTS.md', `# Notes\n\n${BLOCK}\n`);
-  const rs = runRetract(d, { global: false }).filter((r) => r.path === agents);
-  assert.equal(rs.length, 1, `AGENTS.md should be queued once, got ${rs.length}`);
+test('--no-global leaves the home directory as it was', () => {
+  const repo = fresh(); const home = fresh();
+  oldInstall(repo, home, false);
+  const before = tree(home).map((f) => [f, readFileSync(join(home, f), 'utf8')]);
+  runRetract(repo, { home, global: false });
+  assert.deepEqual(tree(home).map((f) => [f, readFileSync(join(home, f), 'utf8')]), before);
+});
+
+test('CLI: without -y it is a dry run', () => {
+  const repo = fresh(); const home = fresh();
+  oldInstall(repo, home, false);
+  const before = [tree(repo), tree(home)];
+  const r = runCli(['uninstall', repo], { home });
+  assert.equal(r.status, 0, r.describe());
+  assert.match(r.stderr, /Dry run/);
+  assert.deepEqual([tree(repo), tree(home)], before);
+  assert.equal(runCli(['uninstall', repo, '-y'], { home }).status, 0);
+  assert.deepEqual([tree(repo), tree(home)], [[], []]);
+});
+
+test('a symlinked config is emptied, not unlinked', { skip: process.platform === 'win32' }, () => {
+  const repo = fresh(); const dotfiles = fresh();
+  const target = write(dotfiles, 'mcp.json', JSON.stringify({ mcpServers: { graft: {} } }));
+  symlinkSync(target, join(repo, '.mcp.json'));
+  runRetract(repo, { global: false });
+  assert.ok(lstatSync(join(repo, '.mcp.json')).isSymbolicLink());
+  assert.equal(readFileSync(target, 'utf8'), '{}\n');
+});
+
+test('a graft block with no end marker is reported, not cut to the end of the file', () => {
+  const repo = fresh();
+  const text = '# Mine\n<!-- graft:start -->\nstale\n\nmore of mine\n';
+  const agents = write(repo, 'AGENTS.md', text);
+  assert.equal(byPath(runRetract(repo, { global: false })).get(agents), 'skipped-unparseable');
+  assert.equal(readFileSync(agents, 'utf8'), text);
 });
