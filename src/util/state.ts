@@ -104,32 +104,15 @@ export interface BuildConfig {
   followNestedRepos?: boolean;
 }
 
-/** Local, Git-ignored repository configuration. Kept outside generated
+/** Local repository configuration. Kept outside generated
  * `graft/` output so deleting/replacing that cache, workspace federation, and
  * custom `--dir` builds cannot erase or redirect the persisted choice. */
 export const BUILD_CONFIG_DIR = '.graft';
 
 export function buildConfigPath(d: string): string { return join(d, BUILD_CONFIG_DIR, 'config.json'); }
 
-/** Keep local build configuration out of Git without coupling it to the
- * generated graph directory. Best-effort, matching graph-cache ignore setup. */
-function ensureBuildConfigIgnored(d: string): void {
-  const path = join(d, '.gitignore');
-  let current = '';
-  try { current = readFileSync(path, 'utf8'); } catch { /* no .gitignore yet */ }
-  const present = current.split('\n').some((line) => {
-    const value = line.trim();
-    return value === BUILD_CONFIG_DIR || value === `${BUILD_CONFIG_DIR}/` || value === `/${BUILD_CONFIG_DIR}/`;
-  });
-  if (present) return;
-  const gap = current === '' ? '' : current.endsWith('\n') ? '\n' : '\n\n';
-  const block = `${gap}# graft's local repository settings — not committed.\n/${BUILD_CONFIG_DIR}/\n`;
-  try { writeFileSync(path, current + block); } catch { /* best-effort */ }
-}
-
 export function readBuildConfig(d: string): BuildConfig | null { return readJson<BuildConfig>(buildConfigPath(d)); }
 export function writeBuildConfig(d: string, c: BuildConfig): void {
-  ensureBuildConfigIgnored(d);
   writeJsonAtomic(buildConfigPath(d), c);
 }
 

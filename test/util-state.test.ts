@@ -7,7 +7,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -38,7 +38,7 @@ test("writeBuildConfig + readBuildConfig round-trip includeDirs", () => {
   assert.deepEqual(readBuildConfig(d), { includeDirs: ["build", "vendor"] });
   assert.equal(buildConfigPath(d), join(d, ".graft", "config.json"));
   assert.equal(existsSync(join(d, "graft", ".cache", "config.json")), false);
-  assert.match(readFileSync(join(d, ".gitignore"), "utf8"), /^\/\.graft\/$/m);
+  assert.equal(existsSync(join(d, ".gitignore")), false, "graft never writes ignore files");
 });
 
 test("readIncludeDirs turns a persisted list into a Set; an empty persisted list reads as undefined (default behavior)", () => {

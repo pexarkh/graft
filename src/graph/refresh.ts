@@ -16,10 +16,8 @@
  *   the freshness record. Not the markdown cards and not `INDEX.md`; those belong
  *   to an explicit `graft build`.
  *
- * One case is not drift but absence: inside a git worktree there is no graph at all,
- * because `graft/` is gitignored and so was never checked out. The gate covers that
- * too — it copies the parent checkout's graph in (`./seed.ts`) and then treats the
- * difference between the two checkouts as ordinary drift, which is exactly what it is.
+ * It never creates a graph. A repo or worktree that was never built stays that way,
+ * down to not creating an empty folder, until someone runs `graft build` there.
  */
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -29,7 +27,6 @@ import { CACHE_DIR } from "../context/node-file.js";
 import { buildGraph } from "./build.js";
 import { driftCount, isClean, probeDrift, readFingerprint, type Drift } from "./fingerprint.js";
 import { invalidateGraphCaches } from "./load.js";
-import { seedGraph, type SeedResult } from "./seed.js";
 import { wiringPath } from "./write.js";
 
 /** How long to wait for another process's in-flight rebuild before giving up and
@@ -104,33 +101,6 @@ async function waitForLock(cache: string): Promise<boolean> {
 }
 
 /**
- * Copy a parent checkout's graph in, holding the same lock a rebuild would.
- *
- * Two MCP tool calls in a fresh worktree arrive here at the same moment, and an 8 MB
- * copy is long enough for both to start one. The loser waits, then finds the graph
- * already there and reports nothing — which is why the caller re-checks the file
- * rather than trusting this return value.
- */
-async function seedUnderLock(
-  dir: string,
-  outDir: string,
-  contextDir?: string,
-): Promise<SeedResult & { busy?: boolean }> {
-  const lockCache = join(outDir, CACHE_DIR);
-  // `busy` matters: with no graph on disk there is nothing to fall back to, so a
-  // caller that stayed silent here would emit the bare "no matching nodes" this whole
-  // mechanism exists to remove. Say what happened instead.
-  if (!(await waitForLock(lockCache))) return { seeded: false, busy: true };
-  const unhook = releaseOnSignal(lockCache);
-  try {
-    return seedGraph(dir, { contextDir });
-  } finally {
-    unhook();
-    releaseLockIn(lockCache);
-  }
-}
-
-/**
  * Rebuild `root`'s structural graph if the working tree has moved since the last
  * build. Cheap and side-effect-free when nothing changed, which is the usual case.
  *
@@ -142,43 +112,20 @@ export async function ensureFreshGraph(root: string, opts: RefreshOptions = {}):
   try {
     const dir = resolve(root);
     const outDir = contextDirFor(dir, opts.contextDir);
-    let seededFrom: string | undefined;
-    if (!existsSync(wiringPath(outDir))) {
-      // One case has a graph to work with even though this checkout has none: a git
-      // worktree, whose parent checkout's `graft/` git could not check out. Copy it
-      // in and carry on — the drift below is then exactly the diff between the two
-      // checkouts, and repairing it is what makes the copied graph honest here.
-      const seed = await seedUnderLock(dir, outDir, opts.contextDir);
-      seededFrom = seed.from;
-      // Still nothing (not a worktree, parent never built, or a concurrent seed we
-      // lost the race for and which we now re-check for): the caller's own "no graph
-      // — run graft build" message is the right answer. Auto-building a whole repo
-      // under a query is a surprise, and it's the one case where the user hasn't
-      // opted into graft at all yet.
-      if (!existsSync(wiringPath(outDir))) {
-        return seed.busy
-          ? { refreshed: false, note: "another process is still copying the graph into this worktree — retry the query in a moment" }
-          : CLEAN;
-      }
-    }
-    const seedNote = seededFrom ? `copied the graph from the main checkout (${seededFrom})` : undefined;
+    if (!existsSync(wiringPath(outDir))) return CLEAN;
 
     // null = no fingerprint at all: a graph built before this mechanism existed,
     // or by a different extractor build. Rebuild once — that lays the fingerprint
     // down, so it costs exactly one build, not one per query.
     const drift = probeDrift(dir, outDir);
-    if (drift && isClean(drift)) return seedNote ? { refreshed: false, note: seedNote } : CLEAN;
+    if (drift && isClean(drift)) return CLEAN;
 
-    // On the default layout this is `<root>/graft/.cache/.sync.lock`, the very file
-    // the Claude Code hooks lock — so this refresh and the background sync can
-    // never rebuild at the same time.
     const lockCache = join(outDir, CACHE_DIR);
     if (!(await waitForLock(lockCache))) {
-      const busy = "a graph rebuild is already in flight — answering from the current graph";
       return {
         refreshed: false,
         drift: drift ?? undefined,
-        note: seedNote ? `${seedNote}; ${busy}` : busy,
+        note: "a graph rebuild is already in flight — answering from the current graph",
       };
     }
     const unhook = releaseOnSignal(lockCache);
@@ -192,7 +139,7 @@ export async function ensureFreshGraph(root: string, opts: RefreshOptions = {}):
       const now = drift ? probeDrift(dir, outDir) : null;
       if (now && isClean(now)) {
         invalidateGraphCaches(outDir);
-        return seedNote ? { refreshed: false, note: seedNote } : CLEAN;
+        return CLEAN;
       }
       // Tier-1 only: no summarizer, so no LLM call and no network, ever. And
       // `graphOnly`: write the graph, the ask sidecar and the fingerprint, nothing
@@ -204,7 +151,7 @@ export async function ensureFreshGraph(root: string, opts: RefreshOptions = {}):
       const onlyDirs = readFingerprint(outDir)?.onlyDirs;
       await buildGraph(dir, { contextDir: opts.contextDir, graphOnly: true, onlyDirs });
       invalidateGraphCaches(outDir);
-      return { refreshed: true, drift: drift ?? undefined, note: seedNote };
+      return { refreshed: true, drift: drift ?? undefined };
     } finally {
       unhook();
       releaseLockIn(lockCache);
@@ -255,8 +202,5 @@ export function refreshNote(r: RefreshResult): string | null {
   if (!r.refreshed) return r.note ? `[graft] ${r.note}` : null;
   const n = r.drift ? driftCount(r.drift) : 0;
   const built = `refreshed the graph (${n || "?"} file${n === 1 ? "" : "s"} changed) before answering`;
-  // Both facts, when a worktree was seeded *and* the copy needed repairing: the
-  // count is the interesting half (it's the branch diff), the provenance explains
-  // where a graph came from in a directory the user knows they never built.
   return r.note ? `[graft] ${built} — ${r.note}` : `[graft] ${built}`;
 }

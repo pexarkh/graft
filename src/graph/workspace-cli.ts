@@ -5,9 +5,11 @@
  * engine dependencies). The federated command bodies live in `workspace.ts`;
  * this file only renders them and wires the child builds through the engine.
  */
+import { join } from "node:path";
 import { Graft } from "../engine.js";
-import { contextDirFor, ensureGitignored } from "../context/node-file.js";
+import { contextDirFor } from "../context/node-file.js";
 import { patchBuildConfig, type BuildConfig } from "../util/state.js";
+import { GITIGNORE_TIP, graphShowsInGit } from "../util/gitignore.js";
 import type { EngineConfig } from "../ai/providers.js";
 import { addUsage, emptyUsage, formatUsage, formatUsageByModel, mergeUsageByModel, type UsageTotals } from "../ai/llm/types.js";
 import { formatAsk } from "../ask/ask.js";
@@ -91,15 +93,12 @@ export async function runWorkspaceBuild(root: string, opts: WorkspaceBuildOption
     },
     opts.onlyDirs,
   );
-  // Each child self-ignored during its own build; the parent's federation
-  // index (graft/workspace.json) is written outside buildGraph, so ignore it here too.
-  ensureGitignored(root, contextDirFor(root, opts.override));
   console.log(`✓ workspace: ${children.length} repos federated → graft/workspace.json`);
   if (opts.deep) {
     console.log(`  ${formatUsage(usage)} across all repos`);
     for (const line of formatUsageByModel(usageByModel)) console.log(line);
   }
-  console.log(`  graft/ is git-ignored — each teammate runs \`graft build\` to regenerate it locally.`);
+  if (children.some((c) => graphShowsInGit(join(root, c), contextDirFor(join(root, c))))) console.log(`  ${GITIGNORE_TIP}`);
 }
 
 export function runWorkspaceAsk(

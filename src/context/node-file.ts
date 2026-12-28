@@ -77,14 +77,8 @@ export const MANIFEST_VERSION = 1;
 const GEN_START = "<!-- context:generated:start -->";
 const GEN_END = "<!-- context:generated:end -->";
 const MANIFEST_FILE = "manifest.json";
-/** Gitignored cache dir (per-file summaries + extractions), never committed. */
+/** Regenerable cache dir (per-file summaries + extractions). */
 export const CACHE_DIR = ".cache";
-
-/** Env kill switch — same truthy parsing as `GRAFT_NO_REFRESH` in ../graph/refresh.ts. */
-function envTruthy(name: string): boolean {
-  const v = process.env[name];
-  return v !== undefined && v !== "" && v !== "0" && v !== "false";
-}
 
 /** Turn a display name into a stable, filesystem- and link-safe slug. */
 export function slugify(name: string): string {
@@ -109,82 +103,6 @@ export function digestSources(sources: SourceRef[]): string {
 export function contextDirFor(root: string, override?: string): string {
   if (override) return override;
   return join(root, "graft");
-}
-
-/**
- * Make sure the repo's root `.gitignore` ignores the graft output dir. The
- * graph is a local, regenerable cache (like `node_modules`), not a committed
- * artifact, so every `graft build` adds the entry itself the first time — the
- * user never has to think about it. No-ops when the entry is already present
- * or the dir lives outside `root` (a custom `--dir` elsewhere, which can't be
- * expressed as a repo-relative ignore). Best-effort: an unwritable `.gitignore`
- * must never abort a build, so write failures are swallowed.
- */
-const GRAPH_CACHE_NOTE = "graft's local graph cache — regenerable, not committed (run `graft build`).";
-
-export function ensureGitignored(root: string, contextDir: string, note = GRAPH_CACHE_NOTE): void {
-  if (envTruthy("GRAFT_NO_GITIGNORE")) return;
-  const rel = relPosix(root, contextDir);
-  if (rel === "" || rel.startsWith("..")) return; // dir is at/above the repo root — nothing sane to ignore
-  const bare = stripTrailingSlashes(rel); // "graft" (or a `--dir` subpath like "tools/ctx")
-  // Root-ANCHORED, so it ignores exactly this repo's `graft/` and not a directory named
-  // `graft` at any depth. An unanchored `graft/` also matched `.claude/skills/graft/`, so
-  // committing the skill graft just wrote was silently dropped (#79). `rel` is always
-  // repo-relative here, so a leading `/` is always safe (incl. a `--dir` subpath).
-  const entry = `/${bare}/`;
-  const path = join(root, ".gitignore");
-  let current = "";
-  try { current = readFileSync(path, "utf8"); } catch { /* no .gitignore yet — we create one */ }
-  // Accept the anchored form AND the older unanchored `graft/` / `graft`, so existing
-  // repos aren't double-appended and a hand-anchored entry survives the next build.
-  const present = current.split("\n").some((l) => {
-    const t = l.trim();
-    return t === entry || t === `${bare}/` || t === bare;
-  });
-  if (present) return;
-  const gap = current === "" ? "" : current.endsWith("\n") ? "\n" : "\n\n";
-  const block = `${gap}# ${note}\n${entry}\n`;
-  try { writeFileSync(path, current + block); } catch { /* best-effort — build already succeeded */ }
-}
-
-/**
- * Keep the card tree greppable even though it's gitignored, by writing a root
- * `.ignore` that re-admits it.
- *
- * The cards exist so that a `grep <symbol>` lands on a ~150-token card instead of
- * a whole source file. Making the graph a local cache (and so gitignored) silently
- * broke that: **ripgrep honours `.gitignore`**, and every ripgrep-backed search
- * tool inherits the blind spot — verified by a card that names a symbol which
- * default `rg` will not return and `rg -uu` finds instantly. `.ignore` is read at
- * higher precedence than `.gitignore`, so re-admitting the tree there restores
- * search without git ever tracking a byte of it.
- *
- * The two negative entries matter as much as the positive one: `.cache/` holds a
- * multi-MB parse memo and `.graph/` holds `wiring.json`, and dropping either into
- * every repo-wide search would be worse than the problem being fixed.
- *
- * Same contract as {@link ensureGitignored}: idempotent, skips a context dir
- * outside `root`, and swallows write failures — a build that already succeeded
- * must not fail over a convenience file.
- */
-export function ensureSearchable(root: string, contextDir: string): void {
-  if (envTruthy("GRAFT_NO_IGNORE")) return;
-  const rel = relPosix(root, contextDir);
-  if (rel === "" || rel.startsWith("..")) return; // outside the repo — nothing to re-admit
-  const dir = stripTrailingSlashes(rel);
-  const entry = `!${dir}/`;
-  const path = join(root, ".ignore");
-  let current = "";
-  try { current = readFileSync(path, "utf8"); } catch { /* no .ignore yet — we create one */ }
-  // Any mention of the negation means a human (or a previous build) has already
-  // had an opinion here; leave it alone rather than append a second copy.
-  if (current.split("\n").some((l) => l.trim() === entry)) return;
-  const gap = current === "" ? "" : current.endsWith("\n") ? "\n" : "\n\n";
-  const block =
-    `${gap}# graft's cards are gitignored but should stay greppable: ripgrep reads\n` +
-    `# .ignore before .gitignore, so this re-admits the tree to search only.\n` +
-    `${entry}\n${dir}/${CACHE_DIR}/\n${dir}/${GRAPH_DIR}/\n`;
-  try { writeFileSync(path, current + block); } catch { /* best-effort */ }
 }
 
 /** Render the generated body (Summary + Related) for a node. */

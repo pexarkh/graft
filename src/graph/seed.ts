@@ -82,7 +82,7 @@ export function mainWorktreeRoot(root: string): string | null {
     const dot = join(root, ".git");
     if (statSync(dot).isDirectory()) return null;
     // Read the pointer without a regex. `/^gitdir:[ \t]*(.+?)[ \t]*$/m` is the
-    // polynomial-ReDoS shape CodeQL flagged on `ensureSearchable` (`js/polynomial-redos`,
+    // polynomial-ReDoS shape CodeQL flagged elsewhere (`js/polynomial-redos`,
     // fixed in 44a191e): `.` also matches space and tab, so the lazy group and the
     // trailing `[ \t]*` overlap and a line of blanks costs O(n²). Same conclusion as
     // that fix — the ambiguity buys nothing, and split/startsWith/trim is linear and
@@ -203,7 +203,7 @@ function installGraph(srcGraph: string, destGraph: string): void {
  * Copy the parent checkout's graph into `root`'s own `graft/`, if all of this holds:
  * `root` is a linked worktree, it has no graph yet, the parent has one, and no `--dir`
  * override is in play (a custom output dir can't be mapped to a sibling checkout —
- * the same conservatism `ensureGitignored` applies).
+ * so nothing is guessed).
  *
  * Best-effort by contract: the caller's fallback is the behaviour that existed before
  * this function did, so every failure returns `{ seeded: false }` rather than raising.

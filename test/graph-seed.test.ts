@@ -158,7 +158,7 @@ function addWorktree(main: string, name: string): string {
   return wt;
 }
 
-test("a git worktree starts with no graph, and one query gives it a correct one", async () => {
+test("queries in an unbuilt worktree create nothing; `graft build` gives it its own correct graph", async () => {
   const main = gitRepo();
   await buildGraph(main);
   const parentGraph = readFileSync(wiringPath(outOf(main)), "utf8");
@@ -166,50 +166,32 @@ test("a git worktree starts with no graph, and one query gives it a correct one"
   // State that belongs to the checkout that produced it, and must not travel.
   mkdirSync(join(outOf(main), ".cache", "session"), { recursive: true });
   writeFileSync(join(outOf(main), ".cache", "session", "abc.json"), "{}");
-  writeFileSync(join(outOf(main), ".cache", "stats.json"), '{"tokens_saved":999}');
 
   const wt = addWorktree(main, "feature");
-  assert.equal(existsSync(outOf(wt)), false, "git does not check out the gitignored cache");
-  assert.equal(existsSync(wiringPath(outOf(wt))), false);
-
   // The worktree's code differs from the parent's — that difference is the whole
   // reason the copied graph can't just be used as-is.
   writeFileSync(join(wt, "src", "math.ts"), `${MATH}${MUL}`);
 
   const r = await ensureFreshGraph(wt);
-  assert.equal(existsSync(wiringPath(outOf(wt))), true, "the worktree now has its own graph");
-  assert.match(refreshNote(r) ?? "", /copied the graph from the main checkout/);
-  assert.match(refreshNote(r) ?? "", /^\[graft\] refreshed the graph \(1 file changed\)/);
+  assert.equal(refreshNote(r), null);
+  for (const [tool, args] of [
+    ["graft_find_code", { query: "add" }],
+    ["graft_find_all", { pattern: "add" }],
+    ["graft_trace_calls", { symbol: "add" }],
+    ["graft_file_api", { file: "src/math.ts" }],
+    ["graft_repo_map", {}],
+    ["graft_check_freshness", {}],
+  ] as const) await callTool(wt, tool, args);
+  assert.equal(existsSync(outOf(wt)), false, "not even an empty folder");
 
-  const graph = readGraph(wiringPath(outOf(wt)));
-  assert.ok(
-    graph?.nodes.some((n) => n.id === "src/math.ts#mul"),
-    "the graph describes the worktree's code, not the parent's",
-  );
-  assert.ok(graph?.nodes.some((n) => n.id === "src/math.ts#add"), "and kept what didn't change");
-
-  // A query writes only what a query reads (the rule in refresh.ts's header). The
-  // parent's cards describe the parent's *branch*, and nothing on the query path would
-  // ever correct them, so they must not travel — `graft build` regenerates them below.
-  assert.equal(existsSync(join(outOf(wt), "INDEX.md")), false, "a query writes no markdown");
-  assert.equal(existsSync(join(outOf(wt), "graph-extraction-and-loading.md")), false, "nor cards");
-
-  // What did travel is what makes the repair cheap and the answer correct.
-  assert.equal(existsSync(join(outOf(wt), ".cache", "ask-index.json")), true, "the ask sidecar");
-  assert.ok(
-    readdirSync(join(outOf(wt), ".cache")).some((f) => f.startsWith("extract.")),
-    "the extraction memo, or every file would be re-parsed",
-  );
-
-  assert.equal(existsSync(join(outOf(wt), ".cache", "session")), false, "no session transcripts");
-  assert.equal(existsSync(join(outOf(wt), ".cache", "stats.json")), false, "no borrowed savings");
-
-  // …and an explicit build is what produces this checkout's own passive surface.
   const built = await buildGraph(wt);
+  assert.equal(built.seededFrom, main);
+  const graph = readGraph(wiringPath(outOf(wt)));
+  assert.ok(graph?.nodes.some((n) => n.id === "src/math.ts#mul"), "describes the worktree's code, not the parent's");
+  assert.ok(graph?.nodes.some((n) => n.id === "src/math.ts#add"), "and kept what didn't change");
   assert.ok(built.cards > 0, "the build writes cards for this checkout");
   assert.equal(existsSync(join(outOf(wt), "INDEX.md")), true);
-
-  // Seeding reads the parent; it must never write to it.
+  assert.equal(existsSync(join(outOf(wt), ".cache", "session")), false, "no session data");
   assert.equal(readFileSync(wiringPath(outOf(main)), "utf8"), parentGraph, "parent graph untouched");
 
   rmSync(main, { recursive: true, force: true });
@@ -227,7 +209,7 @@ test("a worktree nested inside the repo is seeded too, and isn't double-indexed"
   git(main, "worktree", "add", "--detach", nested, "HEAD");
 
   assert.equal(existsSync(wiringPath(outOf(nested))), false, "still nothing checked out");
-  await ensureFreshGraph(nested);
+  await buildGraph(nested);
   assert.equal(existsSync(wiringPath(outOf(nested))), true, "nested worktrees seed the same way");
 
   await buildGraph(main);
@@ -241,36 +223,16 @@ test("a worktree nested inside the repo is seeded too, and isn't double-indexed"
   rmSync(main, { recursive: true, force: true });
 });
 
-test("the MCP tool answers from a seeded worktree instead of refusing", async () => {
-  const main = gitRepo();
-  await buildGraph(main);
-  const wt = addWorktree(main, "mcp");
-
-  const res = await callTool(wt, "graft_find_code", { query: "add two numbers" });
-  assert.equal(res.isError, false);
-  assert.doesNotMatch(res.text, /no graph found/);
-  assert.match(res.text, /math\.ts/);
-
-  rmSync(main, { recursive: true, force: true });
-  rmSync(wt, { recursive: true, force: true });
-});
-
-test("GRAFT_NO_SEED leaves the worktree exactly as it was", async () => {
+test("GRAFT_NO_SEED makes a worktree's build start from scratch", async () => {
   const main = gitRepo();
   await buildGraph(main);
   const wt = addWorktree(main, "off");
 
   process.env.GRAFT_NO_SEED = "1";
   try {
-    const r = await ensureFreshGraph(wt);
-    assert.equal(existsSync(wiringPath(outOf(wt))), false, "no graph copied");
-    assert.equal(refreshNote(r), null, "and nothing claimed");
-    // The pre-seeding symptom, verbatim: `find_code` on an ungraphed checkout doesn't
-    // say "no graph", it says "no matching nodes" — which reads like "your question
-    // was bad" rather than "there is nothing to search". Worth pinning so the failure
-    // mode this feature removes stays recognisable.
-    const res = await callTool(wt, "graft_find_code", { query: "add" });
-    assert.match(res.text, /no matching nodes/, "back to the pre-seeding behaviour");
+    const built = await buildGraph(wt);
+    assert.equal(built.seededFrom, undefined);
+    assert.equal(built.reused, 0);
   } finally {
     delete process.env.GRAFT_NO_SEED;
   }
@@ -297,7 +259,7 @@ test("seedGraph declines a --dir override and a checkout that already has a grap
   assert.deepEqual(seedGraph(wt), { seeded: false }, "second call has nothing to do");
 
   // The allowlist contract, asserted on a *direct* seed. The end-to-end test above
-  // checks the same files, but only after the refresh gate has run — and that gate
+  // checks the same files, but only after a build — and that
   // writes a fresh fingerprint of its own, which masked a copy that never happened.
   // It did never happen on Windows: `cpSync`'s filter dropped every sidecar while the
   // graph itself (placed separately) arrived, so `probeDrift` found no fingerprint and
@@ -318,7 +280,7 @@ test("seedGraph declines a --dir override and a checkout that already has a grap
 test("a plain repo with no parent checkout is left to `graft build`", async () => {
   const solo = gitRepo(); // a main checkout, never built
   const r = await ensureFreshGraph(solo);
-  assert.equal(existsSync(wiringPath(outOf(solo))), false, "no surprise full build under a query");
+  assert.equal(existsSync(outOf(solo)), false, "no surprise full build under a query");
   assert.equal(refreshNote(r), null);
   rmSync(solo, { recursive: true, force: true });
 });

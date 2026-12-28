@@ -342,21 +342,15 @@ test("a refresh rebuilds the graph but not the markdown projections", async () =
   assert.equal(existsSync(newCard), true);
 });
 
-test("a refresh never writes the repo's .gitignore", async () => {
+test("a refresh rewrites no markdown", async () => {
   const d = repo();
-  await buildGraph(d); // an explicit build DOES self-ignore — that part is unchanged
-  const ignore = join(d, ".gitignore");
-  assert.match(readFileSync(ignore, "utf8"), /graft\//);
-
-  // A repo that excludes graft/ some other way (.git/info/exclude, a global
-  // core.excludesfile) and deliberately has no line here. A query is a read; it must
-  // not hand the user an unexplained modification to a tracked file.
-  rmSync(ignore);
+  await buildGraph(d);
+  const index = join(outOf(d), "INDEX.md");
+  rmSync(index);
   writeFileSync(join(d, "src", "math.ts"), `${MATH}${MUL}`);
   const r = await ensureFreshGraph(d);
-
   assert.equal(r.refreshed, true, "the refresh still happened");
-  assert.equal(existsSync(ignore), false, "and it left .gitignore alone");
+  assert.equal(existsSync(index), false);
 });
 
 test("after waiting out another process's rebuild, the waiter does not rebuild too", async () => {

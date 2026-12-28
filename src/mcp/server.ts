@@ -6,7 +6,6 @@ import { createInterface } from 'node:readline';
 import { TOOLS, callTool } from './tools.js';
 import { mcpInstructions } from './instructions.js';
 import { hasGraftIndex } from '../graph/root.js';
-import { mainWorktreeRoot } from '../graph/seed.js';
 function send(msg: object): void {
   process.stdout.write(`${JSON.stringify(msg)}\n`);
 }
@@ -20,28 +19,16 @@ function replyError(id: unknown, code: number, message: string): void {
 }
 
 /**
- * Which tools this server admits to having.
- *
- * `hosts/claude-global.ts` registers graft at the *user* MCP scope, which starts this
- * server in every project the user opens — including ones that never asked for graft.
- * Six tool schemas is real context, charged on every turn of every session, and in a
- * repo with no graph every one of them can only answer "run graft build". So a repo
- * that never invited graft is told there is nothing to call.
- *
- * The parent-checkout clause is not an optimization, it is the case the global
- * registration exists for: a fresh `git worktree add` has no `graft/` of its own
- * (it's gitignored, so git never checks it out) and gets one from its parent on the
- * first query — see graph/seed.ts. Gating on this tree alone would hide graft in
- * precisely the worktree the user is trying to work in, which is the bug, inverted.
+ * Which tools this server admits to having. A repo with no graph gets none: every
+ * tool could only answer "run graft build", and the schemas cost context on every
+ * turn.
  *
  * A `--dir` override is an explicit "the graph is over there", so it always
  * advertises without a probe.
  */
 function advertised(root: string, dirOverride?: string): typeof TOOLS {
   if (dirOverride !== undefined) return TOOLS;
-  if (hasGraftIndex(root)) return TOOLS;
-  const main = mainWorktreeRoot(root);
-  return main && hasGraftIndex(main) ? TOOLS : [];
+  return hasGraftIndex(root) ? TOOLS : [];
 }
 
 /**

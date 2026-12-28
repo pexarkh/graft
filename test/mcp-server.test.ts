@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -87,43 +87,6 @@ test('a built repo advertises every tool', async () => {
   await buildGraph(dir);
 
   assert.deepEqual(await listTools(dir), ALL_TOOLS);
-});
-
-test('a fresh worktree advertises every tool, on the strength of its parent', async () => {
-  // The case the user-level registration exists for. `graft/` is gitignored, so
-  // `git worktree add` never checks it out and this tree has no graph of its own —
-  // it gets one from the parent on the first query (graph/seed.ts). Gating on this
-  // tree alone would hide graft in exactly the worktree the user came to work in.
-  const main = mkdtempSync(join(tmpdir(), 'graft-mcpwtmain-'));
-  // Identity in the env, not the config: a CI runner has none, and blanking
-  // GIT_CONFIG_GLOBAL removes any it had, so `git commit` would fail.
-  const git = (...args: string[]): void =>
-    execFileSync('git', args, {
-      cwd: main,
-      stdio: 'ignore',
-      env: {
-        ...process.env,
-        GIT_CONFIG_GLOBAL: '/dev/null',
-        GIT_CONFIG_SYSTEM: '/dev/null',
-        GIT_AUTHOR_NAME: 'graft test',
-        GIT_AUTHOR_EMAIL: 'test@example.invalid',
-        GIT_COMMITTER_NAME: 'graft test',
-        GIT_COMMITTER_EMAIL: 'test@example.invalid',
-    },
-    });
-  git('init', '-b', 'main');
-  mkdirSync(join(main, 'src'), { recursive: true });
-  writeFileSync(join(main, 'src', 'math.ts'), 'export function add(a: number, b: number) {\n  return a + b;\n}\n');
-  writeFileSync(join(main, '.gitignore'), 'graft/\n');
-  git('add', '-A');
-  git('commit', '-m', 'init');
-  await buildGraph(main);
-
-  const wt = join(mkdtempSync(join(tmpdir(), 'graft-mcpwt-')), 'feature');
-  git('worktree', 'add', '--detach', wt, 'HEAD');
-  assert.equal(existsSync(join(wt, 'graft')), false, 'the gitignored cache does not travel');
-
-  assert.deepEqual(await listTools(wt), ALL_TOOLS);
 });
 
 test('initialize carries instructions — the layer that survives tool deferral', async () => {

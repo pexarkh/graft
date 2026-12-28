@@ -16,7 +16,7 @@
 import { readFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { walkDir } from "../ingest/fs.js";
-import { contextDirFor, ensureGitignored, ensureSearchable } from "../context/node-file.js";
+import { contextDirFor } from "../context/node-file.js";
 import { extractFile, languageLabelOf, languageOf, type RawEdge } from "./extract.js";
 import { extractGeneric, genericLangOf, warmGenericGrammars } from "./generic.js";
 import { containerLangOf, extractContainer, warmContainerGrammars } from "./container.js";
@@ -76,7 +76,7 @@ export interface GraphBuildOptions {
    * (default true). False forces a cold parse of the whole repo. */
   reuse?: boolean;
   /** Write only what a query reads — the graph, the `ask` sidecar, the freshness
-   * record — and skip the markdown projections and the `.gitignore` touch. Set by
+   * record — and skip the markdown projections. Set by
    * the pre-query refresh (`graph/refresh.ts`); an explicit `graft build` never
    * sets it. See the write block in {@link buildGraph} for why the split exists. */
   graphOnly?: boolean;
@@ -174,13 +174,14 @@ export async function buildGraph(
   const langs = new Set<string>();
   const errors: string[] = [];
 
-  // In a git worktree there is nothing to reuse *yet* — `graft/` is gitignored, so
+  // A new git worktree has nothing to reuse *yet* — `graft/` is normally ignored, so
   // git never checked it out — but the parent checkout's graph is one directory away.
   // Copy it in before reading the priors below and this build is incremental and
   // keeps its paid-for summaries, instead of being a cold parse of the whole repo.
-  // No-ops everywhere else, including on an explicit cold build (`reuse: false`).
+  // No-ops everywhere else, including on an explicit cold build (`reuse: false`), and
+  // never runs for a query's refresh: only `graft build` may create a graph.
   const seed: SeedResult =
-    opts.reuse === false ? { seeded: false } : seedGraph(root, { contextDir: opts.contextDir });
+    opts.reuse === false || opts.graphOnly ? { seeded: false } : seedGraph(root, { contextDir: opts.contextDir });
 
   // Tier-1 memo: unchanged files replay their last parse. `entries` is rebuilt
   // from scratch each run and keyed only by files currently on disk, so deletions
@@ -365,20 +366,11 @@ export async function buildGraph(
   //
   // Skipped entirely on the query path (`graphOnly`). Retrieval answers from
   // wiring.json and the ask sidecar; the markdown surface is for humans and for
-  // the agent's own greps, and it is rebuilt by an explicit `graft build` — which
-  // is what the Claude Code `Stop` hook already runs at the end of a turn. Keeping
-  // it off the query path is what makes a refresh cheap, leaves the repo untouched
-  // (`ensureGitignored` writes `.gitignore`, which a read has no business doing),
-  // and means a failure here can never be triggered by a query.
+  // the agent's own greps, and only an explicit `graft build` rewrites it. Keeping
+  // it off the query path is what makes a refresh cheap, and means a failure here
+  // can never be triggered by a query.
   let cardStats: CardStats = { written: 0, pruned: 0, files: [] };
   if (!opts.graphOnly) {
-    // The graph is a local, regenerable cache — make sure git ignores it. Cheap and
-    // idempotent, so a fresh clone's first build self-ignores.
-    ensureGitignored(root, outDir);
-    // …and that gitignoring it doesn't hide the cards from search: ripgrep honours
-    // .gitignore, so without this the cards can never be grepped, which is the one
-    // way an agent was supposed to stumble onto them.
-    ensureSearchable(root, outDir);
     cardStats = writeCards(graph, outDir);
     writeIndex(outDir, cardStats.files);
     // Backfill concept nodes with their `covers:` symbol/file:line list (the
