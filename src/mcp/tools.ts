@@ -7,7 +7,7 @@ import { formatAsk, skeleton, formatSkeleton } from '../ask/ask.js';
 import { formatCheckReport } from '../context/check.js';
 import { formatGraphCheckReport } from '../graph/check.js';
 import { loadGraphCached } from '../graph/load.js';
-import { ensureFreshChildren, ensureFreshGraph, refreshNote } from '../graph/refresh.js';
+import { prepareQuery } from '../graph/query.js';
 import { contextDirFor } from '../context/node-file.js';
 import { resolveSymbol, edgeWalk, type Direction, type EdgeHit } from '../graph/traverse.js';
 import { callersSavings, headerOf, hitLine, looseNoteFor } from '../graph/traverse-cli.js';
@@ -21,8 +21,11 @@ import {
   federateCheck,
   federateGrep,
   federateMap,
-  readWorkspace,
+  federateSkeleton,
+  formatWorkspaceCallers,
+  formatWorkspaceMap,
 } from '../graph/workspace.js';
+import type { WorkspaceScope } from '../graph/workspace-scope.js';
 import type { NodeV1 } from '../graph/types.js';
 import { canonicalToolName } from './tool-names.js';
 
@@ -31,6 +34,9 @@ export interface ToolDef {
   description: string;
   inputSchema: object;
 }
+
+const IN_DESCRIPTION =
+  'in a workspace of several repos: the folder of the repo or worktree to search, e.g. "service_worktrees/my-branch"; in a single repo: a path to narrow to, e.g. "server/src"';
 
 const NO_GRAPH = 'no graph found — run `graft build` first';
 
@@ -52,10 +58,7 @@ export const TOOLS: ToolDef[] = [
           type: 'boolean',
           description: 'inline whole definition spans instead of the default ≤8-line crux excerpts',
         },
-        in: {
-          type: 'string',
-          description: 'narrow to nodes under this path prefix, filtered before scoring (segment-aware, like scopeOf)',
-        },
+        in: { type: 'string', description: IN_DESCRIPTION },
       },
       required: ['query'],
     },
@@ -68,6 +71,7 @@ export const TOOLS: ToolDef[] = [
       type: 'object',
       properties: {
         file: { type: 'string', description: 'repo-relative path (or unique basename) of the file' },
+        in: { type: 'string', description: IN_DESCRIPTION },
       },
       required: ['file'],
     },
@@ -75,7 +79,7 @@ export const TOOLS: ToolDef[] = [
   {
     name: 'graft_check_freshness',
     description: 'Report whether the committed graph is in sync with the code (drift check).',
-    inputSchema: { type: 'object', properties: {} },
+    inputSchema: { type: 'object', properties: { in: { type: 'string', description: 'in a workspace: the repo, worktree or folder to check' } } },
   },
   {
     name: 'graft_trace_calls',
@@ -91,7 +95,7 @@ export const TOOLS: ToolDef[] = [
           description: '"in" (default) = callers/dependents; "out" = callees/dependencies',
         },
         depth: { description: 'transitive walk depth for blast radius (default 1 = direct edges only); pass "all" for the full connected closure — every source that would be affected' },
-        in: { type: 'string', description: 'narrow matches to nodes at or under this repo-relative path prefix, e.g. server/src' },
+        in: { type: 'string', description: IN_DESCRIPTION },
       },
       required: ['symbol'],
     },
@@ -104,7 +108,7 @@ export const TOOLS: ToolDef[] = [
       type: 'object',
       properties: {
         pattern: { type: 'string', description: 'regex pattern (or literal string with fixed: true)' },
-        in: { type: 'string', description: 'narrow to files at or under this repo-relative path prefix, e.g. server/src' },
+        in: { type: 'string', description: IN_DESCRIPTION },
         ignore_case: { type: 'boolean', description: 'case-insensitive match' },
         fixed: { type: 'boolean', description: 'treat pattern as a literal string, not a regex' },
       },
@@ -119,6 +123,7 @@ export const TOOLS: ToolDef[] = [
       type: 'object',
       properties: {
         max_dirs: { type: 'number', description: 'max directory entries shown, rest counted into dropped (default 16)' },
+        in: { type: 'string', description: IN_DESCRIPTION },
       },
     },
   },
@@ -145,55 +150,70 @@ function renderMatches(
     .join('\n\n');
 }
 
-/** When the MCP server is rooted at a workspace parent, the ask/callers/grep/
- * map/check tools federate across the children — identical to the CLI. Returns
- * null for tools that don't federate (skeleton is per-file), so the caller
- * falls through to the normal single-graph path. */
+type ToolResult = { text: string; isError: boolean };
+
+/** A non-empty string argument, or undefined. */
+function str(args: Record<string, unknown>, key: string): string | undefined {
+  const v = args[key];
+  return typeof v === 'string' && v !== '' ? v : undefined;
+}
+
+function positive(args: Record<string, unknown>, key: string): number | undefined {
+  const v = args[key];
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined;
+}
+
+/** `depth: "all"` walks the full transitive closure — every connected source —
+ * terminating when no new node is reached. */
+function depthOf(args: Record<string, unknown>): number {
+  if (args.depth === 'all' || args.depth === 'full') return Number.POSITIVE_INFINITY;
+  return Math.max(1, Math.floor(positive(args, 'depth') ?? 1));
+}
+
+function grepOptions(args: Record<string, unknown>): { ignoreCase: boolean; fixed: boolean } {
+  return { ignoreCase: args.ignore_case === true, fixed: args.fixed === true };
+}
+
+/** Every tool, answered from the chosen repos of a workspace — identical to the CLI. */
 async function callWorkspaceTool(
   root: string,
-  dirOverride: string | undefined,
+  scope: WorkspaceScope,
   name: string,
   args: Record<string, unknown>,
-): Promise<{ text: string; isError: boolean } | null> {
+): Promise<ToolResult> {
+  const withNotes = (text: string, notes: string): string => (notes ? `${text}\n${notes}` : text);
   switch (name) {
     case 'graft_find_code': {
-      const query = String(args.query ?? '');
+      const query = str(args, 'query');
       if (!query) return { text: 'graft_find_code requires a query', isError: true };
-      const limit = typeof args.limit === 'number' ? args.limit : 5;
-      const inArg = typeof args.in === 'string' && args.in ? args.in : undefined;
-      const r = federateAsk(root, dirOverride, query, { limit, source: true, full: args.full === true, in: inArg });
+      const r = federateAsk(root, scope, query, { limit: positive(args, 'limit') ?? 5, source: true, full: args.full === true });
       return { text: formatAsk(r), isError: false };
     }
+    case 'graft_file_api': {
+      const file = str(args, 'file');
+      if (!file) return { text: 'graft_file_api requires a file', isError: true };
+      const r = federateSkeleton(root, scope, file);
+      return { text: formatSkeleton(r), isError: r.entries.length === 0 };
+    }
     case 'graft_trace_calls': {
-      const symbol = String(args.symbol ?? args.file ?? '');
+      const symbol = str(args, 'symbol') ?? str(args, 'file');
       if (!symbol) return { text: 'graft_trace_calls requires a symbol', isError: true };
-      const { text, found } = federateCallers(root, dirOverride, symbol, {
-        direction: args.direction === 'out' ? 'out' : 'in',
-        depth: typeof args.depth === 'number' && Number.isFinite(args.depth) ? args.depth : undefined,
-        in: typeof args.in === 'string' && args.in ? args.in : undefined,
-      });
-      return { text, isError: !found };
+      const opts = { direction: args.direction === 'out' ? 'out' : 'in', depth: depthOf(args) } as const;
+      const r = federateCallers(root, scope, symbol, opts);
+      return { text: formatWorkspaceCallers(symbol, r, opts), isError: r.repos.length === 0 };
     }
     case 'graft_find_all': {
-      const pattern = String(args.pattern ?? '');
+      const pattern = str(args, 'pattern');
       if (!pattern) return { text: 'graft_find_all requires a pattern', isError: true };
-      const { result, coverage } = federateGrep(root, dirOverride, pattern, {
-        ignoreCase: typeof args.ignore_case === 'boolean' ? args.ignore_case : undefined,
-        fixed: typeof args.fixed === 'boolean' ? args.fixed : undefined,
-      });
-      const text = result.totalHits === 0 ? zeroHitNote(result) : formatGrepResult(result);
-      return { text: coverage ? `${text}\n${coverage}` : text, isError: false };
+      const { result, notes } = federateGrep(root, scope, pattern, grepOptions(args));
+      return { text: withNotes(result.totalHits === 0 ? zeroHitNote(result) : formatGrepResult(result), notes), isError: false };
     }
-    case 'graft_repo_map': {
-      const maxDirs = typeof args.max_dirs === 'number' && Number.isFinite(args.max_dirs) && args.max_dirs > 0 ? args.max_dirs : undefined;
-      return { text: federateMap(root, dirOverride, { maxDirs }), isError: false };
-    }
-    case 'graft_check_freshness': {
-      const { text } = await federateCheck(root, dirOverride);
-      return { text, isError: false };
-    }
+    case 'graft_repo_map':
+      return { text: formatWorkspaceMap(federateMap(root, scope, { maxDirs: positive(args, 'max_dirs') })), isError: false };
+    case 'graft_check_freshness':
+      return { text: (await federateCheck(root, scope)).text, isError: false };
     default:
-      return null;
+      return { text: `unknown tool: ${name}`, isError: true };
   }
 }
 
@@ -212,27 +232,30 @@ const NO_REFRESH_TOOLS = new Set(['graft_check_freshness']);
  */
 export { canonicalToolName };
 
+/** `startDir` is where the server was started: inside a repo of a workspace, that
+ * repo is what an unscoped call means. */
 export async function callTool(
   root: string,
   requestedName: string,
   args: Record<string, unknown>,
   dirOverride?: string,
-): Promise<{ text: string; isError: boolean }> {
+  startDir?: string,
+): Promise<ToolResult> {
   try {
     const name = canonicalToolName(requestedName);
-    const ws = readWorkspace(root, dirOverride);
     // Freshness first: an answer that cites file:line has to be about the code as
     // it is right now, including edits nobody has committed (or even saved through
     // this agent). ~3ms when nothing moved; a structural, $0 rebuild when it did.
-    let note: string | null = null;
-    if (!NO_REFRESH_TOOLS.has(name)) {
-      const r = ws
-        ? await ensureFreshChildren(root, ws.children, { contextDir: dirOverride })
-        : await ensureFreshGraph(root, { contextDir: dirOverride });
-      note = refreshNote(r);
-    }
-    const fed = ws ? await callWorkspaceTool(root, dirOverride, name, args) : null;
-    const res = fed ?? (await callSingleTool(root, name, args, dirOverride));
+    const { scope, note } = await prepareQuery(root, {
+      in: str(args, 'in'),
+      file: name === 'graft_file_api' ? str(args, 'file') : undefined,
+      startDir,
+      contextDir: dirOverride,
+      refresh: !NO_REFRESH_TOOLS.has(name),
+    });
+    const res = scope
+      ? await callWorkspaceTool(root, scope, name, args)
+      : await callSingleTool(root, name, args, dirOverride);
     return note ? { ...res, text: `${note}\n${res.text}` } : res;
   } catch (err) {
     return { text: err instanceof Error ? err.message : String(err), isError: true };
@@ -245,80 +268,59 @@ async function callSingleTool(
   name: string,
   args: Record<string, unknown>,
   dirOverride?: string,
-): Promise<{ text: string; isError: boolean }> {
+): Promise<ToolResult> {
+  const engine = new Graft({ contextDir: dirOverride });
+  if (name === 'graft_check_freshness') {
+    const r = engine.check(root);
+    const g = await engine.checkGraph(root);
+    const parts = [formatCheckReport(r)];
+    if (!g.missing) parts.push(formatGraphCheckReport(g));
+    return { text: parts.join('\n\n'), isError: false };
+  }
+  const inPath = str(args, 'in');
+  const w = loadGraphCached(contextDirFor(root, dirOverride));
   switch (name) {
-      case 'graft_find_code': {
-        const query = String(args.query ?? '');
-        if (!query) return { text: 'graft_find_code requires a query', isError: true };
-        const limit = typeof args.limit === 'number' ? args.limit : 5;
-        const engine = new Graft({ contextDir: dirOverride });
-        const inArg = typeof args.in === 'string' && args.in ? args.in : undefined;
-        const r = engine.ask(root, query, { limit, source: true, full: args.full === true, in: inArg });
-        return { text: formatAsk(r), isError: false };
-      }
-      case 'graft_file_api': {
-        const file = String(args.file ?? '');
-        if (!file) return { text: 'graft_file_api requires a file', isError: true };
-        const r = skeleton(root, file, { contextDir: dirOverride });
-        return { text: formatSkeleton(r), isError: !r.entries.length && !!r.note };
-      }
-      case 'graft_check_freshness': {
-        const engine = new Graft({ contextDir: dirOverride });
-        const r = engine.check(root);
-        const g = await engine.checkGraph(root);
-        const parts = [formatCheckReport(r)];
-        if (!g.missing) parts.push(formatGraphCheckReport(g));
-        return { text: parts.join('\n\n'), isError: false };
-      }
-      case 'graft_trace_calls': {
-        // One tool covers callers (direction:in, the default), callees
-        // (direction:out), and blast radius (depth>1). edgeWalk handles the
-        // file-seed aggregation that the old graft_blast_radius did: for a
-        // file at depth>1 it walks the file node AND every symbol defined in
-        // it, so dependents that call into a symbol (targeting the SYMBOL id,
-        // never the FILE id) aren't silently dropped.
-        const symbol = String(args.symbol ?? args.file ?? '');
-        if (!symbol) return { text: 'graft_trace_calls requires a symbol', isError: true };
-        const w = loadGraphCached(contextDirFor(root, dirOverride));
-        if (!w) return { text: NO_GRAPH, isError: true };
-        const inOpt = typeof args.in === 'string' && args.in ? { in: args.in } : {};
-        const matches = resolveSymbol(w, symbol, inOpt);
-        if (matches.length === 0) return { text: unknownSymbolText(symbol), isError: true };
-        const direction: Direction = args.direction === 'out' ? 'out' : 'in';
-        // `depth: "all"` (or a huge number) walks the full transitive closure —
-        // every connected source — terminating when no new node is reached.
-        const depth =
-          args.depth === 'all' || args.depth === 'full'
-            ? Number.POSITIVE_INFINITY
-            : typeof args.depth === 'number' && Number.isFinite(args.depth) && args.depth >= 1
-              ? Math.floor(args.depth)
-              : 1;
-        const results = matches.map((m) => ({ symbol: m, hits: edgeWalk(w, m, direction, depth) }));
-        const byId = new Map(results.map((r) => [r.symbol.id, r.hits]));
-        const body = renderMatches(direction, depth > 1, matches, (m) => byId.get(m.id) ?? []);
-        const text = withSavings(body, callersSavings(w, results));
-        return { text, isError: false };
-      }
-      case 'graft_find_all': {
-        const pattern = String(args.pattern ?? '');
-        if (!pattern) return { text: 'graft_find_all requires a pattern', isError: true };
-        const w = loadGraphCached(contextDirFor(root, dirOverride));
-        if (!w) return { text: NO_GRAPH, isError: true };
-        const result = grepGraph(w, root, pattern, {
-          ignoreCase: typeof args.ignore_case === 'boolean' ? args.ignore_case : undefined,
-          fixed: typeof args.fixed === 'boolean' ? args.fixed : undefined,
-          in: typeof args.in === 'string' && args.in ? args.in : undefined,
-        });
-        if (result.totalHits === 0) return { text: zeroHitNote(result), isError: false };
-        return { text: formatGrepResult(result), isError: false };
-      }
-      case 'graft_repo_map': {
-        const w = loadGraphCached(contextDirFor(root, dirOverride));
-        if (!w) return { text: NO_GRAPH, isError: true };
-        const maxDirs = typeof args.max_dirs === 'number' && Number.isFinite(args.max_dirs) && args.max_dirs > 0 ? args.max_dirs : undefined;
-        const map = buildRepoMap(w, { maxDirs });
-        return { text: formatRepoMap(map), isError: false };
-      }
+    case 'graft_find_code': {
+      const query = str(args, 'query');
+      if (!query) return { text: 'graft_find_code requires a query', isError: true };
+      if (!w) return { text: NO_GRAPH, isError: true };
+      const r = engine.ask(root, query, { limit: positive(args, 'limit') ?? 5, source: true, full: args.full === true, in: inPath });
+      return { text: formatAsk(r), isError: false };
+    }
+    case 'graft_file_api': {
+      const file = str(args, 'file');
+      if (!file) return { text: 'graft_file_api requires a file', isError: true };
+      const r = skeleton(root, file, { contextDir: dirOverride, in: inPath });
+      return { text: formatSkeleton(r), isError: !r.entries.length && !!r.note };
+    }
+    case 'graft_trace_calls': {
+      // One tool covers callers (direction:in, the default), callees
+      // (direction:out), and everything affected (depth>1). For a file at depth>1
+      // edgeWalk walks the file node AND every symbol defined in it, so dependents
+      // that call into a symbol (targeting the SYMBOL id, never the FILE id)
+      // aren't silently dropped.
+      const symbol = str(args, 'symbol') ?? str(args, 'file');
+      if (!symbol) return { text: 'graft_trace_calls requires a symbol', isError: true };
+      if (!w) return { text: NO_GRAPH, isError: true };
+      const matches = resolveSymbol(w, symbol, inPath ? { in: inPath } : {});
+      if (matches.length === 0) return { text: unknownSymbolText(symbol), isError: true };
+      const direction: Direction = args.direction === 'out' ? 'out' : 'in';
+      const depth = depthOf(args);
+      const results = matches.map((m) => ({ symbol: m, hits: edgeWalk(w, m, direction, depth) }));
+      const byId = new Map(results.map((r) => [r.symbol.id, r.hits]));
+      const body = renderMatches(direction, depth > 1, matches, (m) => byId.get(m.id) ?? []);
+      return { text: withSavings(body, callersSavings(w, results)), isError: false };
+    }
+    case 'graft_find_all': {
+      const pattern = str(args, 'pattern');
+      if (!pattern) return { text: 'graft_find_all requires a pattern', isError: true };
+      if (!w) return { text: NO_GRAPH, isError: true };
+      const result = grepGraph(w, root, pattern, { ...grepOptions(args), in: inPath });
+      return { text: result.totalHits === 0 ? zeroHitNote(result) : formatGrepResult(result), isError: false };
+    }
+    case 'graft_repo_map':
+      if (!w) return { text: NO_GRAPH, isError: true };
+      return { text: formatRepoMap(buildRepoMap(w, { maxDirs: positive(args, 'max_dirs'), in: inPath })), isError: false };
     default:
       return { text: `unknown tool: ${name}`, isError: true };
   }

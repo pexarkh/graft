@@ -14,6 +14,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { workspaceRepos } from "../src/graph/workspace-scope.js";
 import { runWorkspaceBuild } from "../src/graph/workspace-cli.js";
 import { buildGraph } from "../src/graph/build.js";
 import { readGraph, wiringPath } from "../src/graph/write.js";
@@ -97,8 +98,7 @@ test("A5: a skipped-name workspace child remains discoverable on a later no-flag
     await runWorkspaceBuild(parent, { deep: false, childConfig: {}, includeDirs: ["build"] });
     await runWorkspaceBuild(parent, { deep: false, childConfig: {} });
 
-    const workspace = JSON.parse(readFileSync(join(parent, "graft", "workspace.json"), "utf8")) as { children: string[] };
-    assert.deepEqual(workspace.children, ["app", "build"]);
+    assert.deepEqual(workspaceRepos(parent), ["app", "build"]);
     assert.equal(readFileSync(join(parent, ".graft", "config.json"), "utf8").includes("build"), true);
   } finally {
     rmSync(parent, { recursive: true, force: true });

@@ -36,7 +36,7 @@ function advertised(root: string, dirOverride?: string): typeof TOOLS {
  * resolves package.json relative to the calling module, and from `dist/mcp/` that
  * lookup misses. The caller already knows it.
  */
-export function startMcpServer(root: string, dirOverride?: string, version = '0'): void {
+export function startMcpServer(root: string, dirOverride?: string, version = '0', startDir?: string): void {
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on('line', (line) => {
     const text = line.trim();
@@ -79,7 +79,7 @@ export function startMcpServer(root: string, dirOverride?: string, version = '0'
         // graph/refresh.ts). `callTool` absorbs its own errors, so the only thing
         // that can reject here is a bug — surface it as a JSON-RPC error rather
         // than an unhandled rejection that kills the server.
-        callTool(root, name, args, dirOverride).then(
+        callTool(root, name, args, dirOverride, startDir).then(
           (r) => reply(id, { content: [{ type: 'text', text: r.text }], isError: r.isError }),
           (err) => replyError(id, -32603, err instanceof Error ? err.message : String(err)),
         );

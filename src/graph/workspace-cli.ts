@@ -12,15 +12,20 @@ import { patchBuildConfig, type BuildConfig } from "../util/state.js";
 import { GITIGNORE_TIP, graphShowsInGit } from "../util/gitignore.js";
 import type { EngineConfig } from "../ai/providers.js";
 import { addUsage, emptyUsage, formatUsage, formatUsageByModel, mergeUsageByModel, type UsageTotals } from "../ai/llm/types.js";
-import { formatAsk } from "../ask/ask.js";
+import { formatAsk, formatSkeleton } from "../ask/ask.js";
 import type { Direction } from "./traverse.js";
+import { matchesJson } from "./traverse-cli.js";
+import type { WorkspaceScope } from "./workspace-scope.js";
 import {
   federateAsk,
   federateCallers,
   federateCheck,
   federateGrep,
   federateMap,
+  federateSkeleton,
   formatGrepResult,
+  formatWorkspaceCallers,
+  formatWorkspaceMap,
   migrationNote,
   splitWorkspace,
   zeroHitNote,
@@ -93,7 +98,7 @@ export async function runWorkspaceBuild(root: string, opts: WorkspaceBuildOption
     },
     opts.onlyDirs,
   );
-  console.log(`✓ workspace: ${children.length} repos federated → graft/workspace.json`);
+  console.log(`✓ workspace: ${children.length} repos built`);
   if (opts.deep) {
     console.log(`  ${formatUsage(usage)} across all repos`);
     for (const line of formatUsageByModel(usageByModel)) console.log(line);
@@ -101,60 +106,79 @@ export async function runWorkspaceBuild(root: string, opts: WorkspaceBuildOption
   if (children.some((c) => graphShowsInGit(join(root, c), contextDirFor(join(root, c))))) console.log(`  ${GITIGNORE_TIP}`);
 }
 
+/** Print a command's answer; a problem with the request goes to stderr, exit 1. */
+function run(body: () => void): void {
+  try {
+    body();
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(err instanceof SyntaxError ? `✗ invalid pattern: ${message}` : `✗ ${message}`);
+    process.exit(1);
+  }
+}
+
+const json = (value: unknown): void => console.log(JSON.stringify(value, null, 2));
+
 export function runWorkspaceAsk(
   root: string,
-  override: string | undefined,
+  scope: WorkspaceScope,
   query: string,
-  opts: { limit?: number; source?: boolean; full?: boolean; in?: string; json?: boolean },
+  opts: { limit?: number; source?: boolean; full?: boolean; json?: boolean; graphRank?: boolean },
 ): void {
-  const r = federateAsk(root, override, query, { limit: opts.limit, source: opts.source, full: opts.full, in: opts.in });
-  if (opts.json) console.log(JSON.stringify(r, null, 2));
-  else process.stdout.write(formatAsk(r));
+  run(() => {
+    const r = federateAsk(root, scope, query, opts);
+    if (opts.json) json(r);
+    else process.stdout.write(formatAsk(r));
+  });
+}
+
+export function runWorkspaceSkeleton(root: string, scope: WorkspaceScope, file: string, opts: { json?: boolean }): void {
+  run(() => {
+    const r = federateSkeleton(root, scope, file);
+    if (opts.json) json(r);
+    else process.stdout.write(formatSkeleton(r));
+  });
 }
 
 export function runWorkspaceGrep(
   root: string,
-  override: string | undefined,
+  scope: WorkspaceScope,
   pattern: string,
   opts: { ignoreCase?: boolean; fixed?: boolean; json?: boolean },
 ): void {
-  const { result, coverage } = federateGrep(root, override, pattern, { ignoreCase: opts.ignoreCase, fixed: opts.fixed });
-  if (opts.json) {
-    console.log(JSON.stringify(result, null, 2));
-    return;
-  }
-  if (result.totalHits === 0) {
-    console.error(coverage ? `${zeroHitNote(result)}\n${coverage}` : zeroHitNote(result));
-    return;
-  }
-  process.stdout.write(formatGrepResult(result));
-  if (coverage) console.log(coverage);
+  run(() => {
+    const { result, notes } = federateGrep(root, scope, pattern, opts);
+    if (opts.json) return json(result);
+    if (result.totalHits === 0) console.error(zeroHitNote(result));
+    else process.stdout.write(formatGrepResult(result));
+    if (notes) console.error(notes);
+  });
 }
 
-export function runWorkspaceMap(
-  root: string,
-  override: string | undefined,
-  opts: { maxDirs?: number },
-): void {
-  process.stdout.write(federateMap(root, override, { maxDirs: opts.maxDirs }));
+export function runWorkspaceMap(root: string, scope: WorkspaceScope, opts: { maxDirs?: number; json?: boolean }): void {
+  run(() => {
+    const r = federateMap(root, scope, opts);
+    if (opts.json) json(r.maps);
+    else process.stdout.write(formatWorkspaceMap(r));
+  });
 }
 
-export async function runWorkspaceCheck(root: string, override?: string): Promise<void> {
-  const { text, ok } = await federateCheck(root, override);
+export async function runWorkspaceCheck(root: string, scope: WorkspaceScope): Promise<void> {
+  const { text, ok } = await federateCheck(root, scope);
   process.stdout.write(text);
   if (!ok) process.exit(1);
 }
 
 export function runWorkspaceCallers(
   root: string,
-  override: string | undefined,
+  scope: WorkspaceScope,
   symbol: string,
-  opts: { direction?: Direction; depth?: number; in?: string },
+  opts: { direction: Direction; depth: number; json?: boolean },
 ): void {
-  const { text, found } = federateCallers(root, override, symbol, opts);
-  if (!found) {
-    console.error(`✗ ${text}`);
-    process.exit(1);
-  }
-  process.stdout.write(text + "\n");
+  run(() => {
+    const r = federateCallers(root, scope, symbol, opts);
+    if (r.repos.length === 0) throw new Error(formatWorkspaceCallers(symbol, r, opts));
+    if (opts.json) json({ query: symbol, repos: r.repos.map(({ repo, results }) => ({ repo, matches: matchesJson(opts.direction, results) })) });
+    else process.stdout.write(formatWorkspaceCallers(symbol, r, opts) + "\n");
+  });
 }

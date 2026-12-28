@@ -21,7 +21,8 @@
 import type { GraphV1, NodeV1 } from "./types.js";
 import { languageLabelOf } from "./extract.js";
 import { WALK_RELATIONS } from "./relations.js";
-import { scopeLabel, scopeOf, scopesOfGraph } from "./scopes.js";
+import { assertPrefixIndexed, pathUnderPrefix, scopeLabel, scopeOf, scopesOfGraph } from "./scopes.js";
+import { normalizePathPrefix } from "../util/paths.js";
 import { withSavings, savingsFor, type Savings } from "../context/savings.js";
 
 export interface Hub {
@@ -81,6 +82,8 @@ export interface RepoMap {
 }
 
 export interface BuildRepoMapOptions {
+  /** Map only the part of the repo at or under this path. */
+  in?: string;
   /** Max directory entries kept (the rest are counted into `dropped`). Default 16. */
   maxDirs?: number;
   /** Max hubs listed per directory. Default 3. */
@@ -237,7 +240,11 @@ export function buildRepoMap(graph: GraphV1, opts: BuildRepoMapOptions = {}): Re
   const hubsPerDir = opts.hubsPerDir ?? DEFAULT_HUBS_PER_DIR;
   const hotspotsN = opts.hotspots ?? DEFAULT_HOTSPOTS;
 
-  const fileNodes = graph.nodes.filter((n) => n.kind === "file");
+  const prefix = opts.in ? normalizePathPrefix(opts.in) : "";
+  assertPrefixIndexed(graph, prefix);
+  const nodes = graph.nodes.filter((n) => pathUnderPrefix(n.path, prefix));
+  const ids = new Set(nodes.map((n) => n.id));
+  const fileNodes = nodes.filter((n) => n.kind === "file");
   const totalFiles = fileNodes.length;
   const inDegree = computeInDegree(graph);
 
@@ -247,7 +254,7 @@ export function buildRepoMap(graph: GraphV1, opts: BuildRepoMapOptions = {}): Re
   let scopeGroups: ScopeGroup[] | undefined;
 
   if (scopes.length <= 1) {
-    const computed = computeDirEntries(graph.nodes, inDegree, maxDirs, hubsPerDir, "");
+    const computed = computeDirEntries(nodes, inDegree, maxDirs, hubsPerDir, "");
     dirs = computed.dirs;
     dropped = computed.dropped;
   } else {
@@ -260,20 +267,20 @@ export function buildRepoMap(graph: GraphV1, opts: BuildRepoMapOptions = {}): Re
     dirs = [];
     dropped = 0;
     scopeGroups = scopes.map((s) => {
-      const nodesInScope = graph.nodes.filter((n) => scopeOf(n.path, scopes).prefix === s.prefix);
+      const nodesInScope = nodes.filter((n) => scopeOf(n.path, scopes).prefix === s.prefix);
       const computed = computeDirEntries(nodesInScope, inDegree, maxDirs, hubsPerDir, s.prefix);
       return { scope: scopeLabel(s.prefix), dirs: computed.dirs, dropped: computed.dropped };
-    });
+    }).filter((g) => !prefix || g.dirs.length > 0);
   }
 
-  const allSymbols = graph.nodes.filter((n) => n.kind !== "file");
+  const allSymbols = nodes.filter((n) => n.kind !== "file");
   const hotspots = topHubs(allSymbols, inDegree, hotspotsN);
 
   return {
     totals: {
       files: totalFiles,
       symbols: allSymbols.length,
-      edges: graph.edges.length,
+      edges: prefix ? graph.edges.filter((e) => ids.has(e.source)).length : graph.edges.length,
       languages: sortedLanguages(fileNodes.map((f) => f.path)),
     },
     dirs,

@@ -25,9 +25,6 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, rmSync
 import { join } from "node:path";
 import matter from "gray-matter";
 import { contentHash, normalizeName } from "../util/id.js";
-import { relPosix, stripTrailingSlashes } from "../util/paths.js";
-// Value-only import of a constant; `write.ts` pulls in nothing from here, so no cycle.
-import { GRAPH_DIR } from "../graph/write.js";
 
 /** A source file a node was derived from, with its content hash at generation time. */
 export interface SourceRef {

@@ -1402,6 +1402,8 @@ export interface SkeletonResult {
   file: string;
   entries: SkeletonEntry[];
   note?: string;
+  /** Paths the name could mean, when it is not unique. */
+  ambiguous?: string[];
   /** Tokens-saved baseline: this file read whole vs the signatures-only view. */
   saved?: Savings;
 }
@@ -1409,18 +1411,21 @@ export interface SkeletonResult {
 /** Signatures-only view of one file, straight from the wiring graph — the
  * cheapest way to understand a file's API surface (~10× less than reading it).
  * `file` is matched as an exact repo-relative path, then as a basename. */
-export function skeleton(dir: string, file: string, opts: { contextDir?: string } = {}): SkeletonResult {
+export function skeleton(dir: string, file: string, opts: { contextDir?: string; in?: string } = {}): SkeletonResult {
   const outDir = contextDirFor(resolve(dir), opts.contextDir);
   const graph = loadGraphCached(outDir);
   if (!graph) return { file, entries: [], note: "no wiring graph — run `graft build` first" };
 
+  const prefix = opts.in ? normalizePathPrefix(opts.in) : "";
   let defs = graph.nodes.filter((n) => n.kind !== "file" && n.path === file);
   if (!defs.length) {
     const matches = new Set(
-      graph.nodes.filter((n) => n.path === file || n.path.endsWith(`/${file}`)).map((n) => n.path),
+      graph.nodes
+        .filter((n) => (n.path === file || n.path.endsWith(`/${file}`)) && pathUnderPrefix(n.path, prefix))
+        .map((n) => n.path),
     );
     if (matches.size > 1)
-      return { file, entries: [], note: `ambiguous — matches: ${[...matches].sort().join(", ")}` };
+      return { file, entries: [], ambiguous: [...matches].sort(), note: `ambiguous — matches: ${[...matches].sort().join(", ")}` };
     const [path] = matches;
     if (path) defs = graph.nodes.filter((n) => n.kind !== "file" && n.path === path);
   }

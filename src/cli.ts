@@ -6,7 +6,7 @@
 import "dotenv/config";
 import { Command } from "commander";
 import { statSync } from "node:fs";
-import { relative, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { Graft } from "./engine.js";
 import { resolveConfig, type EngineConfig } from "./ai/providers.js";
 import { formatUsage, formatUsageByModel } from "./ai/llm/types.js";
@@ -18,8 +18,9 @@ import { graftOnPath } from "./hosts/mcp-config.js";
 import { AGENTS, agentIds } from "./hosts/registry.js";
 import { contextDirFor } from "./context/node-file.js";
 import { loadGraphCached } from "./graph/load.js";
-import { ensureFreshChildren, ensureFreshGraph, refreshNote } from "./graph/refresh.js";
-import { isWorkspaceBuildRoot, readWorkspace } from "./graph/workspace.js";
+import { prepareQuery } from "./graph/query.js";
+import { isWorkspaceBuildRoot, readWorkspace, workspacePath, writeWorkspace } from "./graph/workspace.js";
+import { workspaceRepos, type WorkspaceScope } from "./graph/workspace-scope.js";
 import { hasGraftIndex, nearestGraftRoot } from "./graph/root.js";
 import { unsupportedExtensions, supportedExtensions } from "./graph/source-files.js";
 import {
@@ -29,6 +30,7 @@ import {
   runWorkspaceCheck,
   runWorkspaceGrep,
   runWorkspaceMap,
+  runWorkspaceSkeleton,
 } from "./graph/workspace-cli.js";
 import { planRetract, runRetract, changed, type Retraction } from "./hosts/retract.js";
 import { homedir } from "node:os";
@@ -93,34 +95,31 @@ function warnUnsupportedExtensions(exts?: string[]): void {
 const DIR_ARG = ["[dir]", "repository root (default: nearest ancestor with a graft/ index)"] as const;
 
 /**
- * The root a query runs against: the dir the user named, else the nearest
- * ancestor holding a graft index (`graph/root.ts`) so a shell or agent session
- * in a subdirectory still finds the graph. The walk is announced on stderr —
- * answering from an ancestor's graph must never be silent.
+ * The first step of every query command: find the root — the dir the user named,
+ * else the nearest ancestor holding a graft index (`graph/root.ts`) — then choose
+ * what to search and bring it up to date (`graph/query.ts`, shared with the MCP
+ * server). Notes go to stderr so `--json` stdout stays machine-readable.
  */
-function queryRoot(dir?: string): string {
-  if (dir !== undefined) return resolve(dir);
-  const { root, levels } = nearestGraftRoot(process.cwd(), program.opts<GlobalOpts>().dir);
-  if (levels > 0) console.error(`[graft] no graft/ here — answering from ${root}/graft`);
-  return root;
-}
-
-/**
- * Bring the graph up to date with the working tree before a query answers from it
- * — the same gate the MCP tools run (see `graph/refresh.ts`). Cheap when nothing
- * moved; a structural, $0 rebuild when it did. The note goes to stderr so `--json`
- * stdout stays machine-readable.
- */
-async function refreshBefore(dir: string, opts: { refresh?: boolean }): Promise<void> {
-  const globalDir = program.opts<GlobalOpts>().dir;
-  const root = resolve(dir);
-  const disabled = opts.refresh === false;
-  const ws = readWorkspace(root, globalDir);
-  const r = ws
-    ? await ensureFreshChildren(root, ws.children, { contextDir: globalDir, disabled })
-    : await ensureFreshGraph(root, { contextDir: globalDir, disabled });
-  const note = refreshNote(r);
-  if (note) console.error(note);
+async function prepare(
+  dirArg: string | undefined,
+  opts: { in?: string; file?: string; refresh?: boolean },
+): Promise<{ root: string; contextDir?: string; scope: WorkspaceScope | null }> {
+  const contextDir = program.opts<GlobalOpts>().dir;
+  const { root, levels } = dirArg === undefined ? nearestGraftRoot(process.cwd(), contextDir) : { root: resolve(dirArg), levels: 0 };
+  try {
+    const { scope, note } = await prepareQuery(root, {
+      ...opts,
+      contextDir,
+      startDir: dirArg === undefined ? process.cwd() : undefined,
+    });
+    if (levels > 0 && scope) console.error(`[graft] in workspace ${root}`);
+    else if (levels > 0 && hasGraftIndex(root)) console.error(`[graft] no graft/ here — answering from ${root}/graft`);
+    if (note) console.error(note);
+    return { root, contextDir, scope };
+  } catch (err) {
+    console.error(`✗ ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
 }
 
 /** Attached to every query command: `--no-refresh` answers from the graph exactly
@@ -387,19 +386,19 @@ program
   .option("-n, --limit <n>", "max results", "8")
   .option("--source", "inline the source at each file:line hit (retriever mode — the pack IS the answer, no need to re-open files)")
   .option("--full", "with --source: inline whole definition spans instead of the default ≤8-line crux excerpts")
-  .option("--in <path>", "narrow to nodes under this path prefix, filtered before scoring (segment-aware, like scopeOf)")
+  .option("--in <path>", "in a workspace: the repo, worktree or folder to search; in a repo: a path to narrow to")
   .option("--json", "output the result as JSON")
   .option("--no-graph-rank", "rank by lexical relevance only, without the graph-connectivity re-rank (ablation/eval)")
   .option(...NO_REFRESH_FLAG)
   .action(async (query: string, dirArg: string | undefined, opts: { limit: string; source?: boolean; full?: boolean; in?: string; json?: boolean; refresh?: boolean; graphRank?: boolean }) => {
-    const dir = queryRoot(dirArg);
-    await refreshBefore(dir, opts);
-    const askGlobalDir = program.opts<GlobalOpts>().dir;
-    if (readWorkspace(dir, askGlobalDir)) {
-      runWorkspaceAsk(dir, askGlobalDir, query, {
-        limit: Number(opts.limit), source: opts.source, full: opts.full, in: opts.in, json: opts.json,
-      });
+    const { root: dir, contextDir, scope } = await prepare(dirArg, opts);
+    if (scope) {
+      runWorkspaceAsk(dir, scope, query, { ...opts, limit: Number(opts.limit) });
       return;
+    }
+    if (!loadGraphCached(contextDirFor(dir, contextDir))) {
+      console.error("✗ no graph — run graft build first");
+      process.exit(1);
     }
     const engine = engineFrom();
     let r;
@@ -423,14 +422,17 @@ program
   .description("Signatures-only view of one file from the wiring graph — the cheapest way to see a file's API surface")
   .argument("<file>", "repo-relative path (or unique basename) of the file")
   .argument(...DIR_ARG)
+  .option("--in <path>", "in a workspace: the repo, worktree or folder to search; in a repo: a path to narrow to")
   .option("--json", "output the result as JSON")
   .option(...NO_REFRESH_FLAG)
-  .action(async (file: string, dirArg: string | undefined, opts: { json?: boolean; refresh?: boolean }) => {
-    const dir = queryRoot(dirArg);
-    await refreshBefore(dir, opts);
+  .action(async (file: string, dirArg: string | undefined, opts: { in?: string; json?: boolean; refresh?: boolean }) => {
+    const { root, contextDir, scope } = await prepare(dirArg, { ...opts, file });
+    if (scope) {
+      runWorkspaceSkeleton(root, scope, file, opts);
+      return;
+    }
     const { skeleton, formatSkeleton } = await import("./ask/ask.js");
-    const globalOpts = program.opts<{ dir?: string }>();
-    const r = skeleton(dir, file, { contextDir: globalOpts.dir });
+    const r = skeleton(root, file, { contextDir, in: opts.in });
     if (opts.json) console.log(JSON.stringify(r, null, 2));
     else process.stdout.write(formatSkeleton(r));
   });
@@ -440,13 +442,14 @@ program
   .description("Fail if graft/ is stale relative to the code (for CI)")
   .argument(...DIR_ARG)
   .option("-e, --extensions <exts...>", "code extensions to include")
+  .option("--in <path>", "in a workspace: the repo, worktree or folder to check")
   .option("--json", "output the drift as JSON")
-  .action(async (dirArg: string | undefined, opts: { extensions?: string[]; json?: boolean }) => {
+  .action(async (dirArg: string | undefined, opts: { extensions?: string[]; in?: string; json?: boolean }) => {
     warnUnsupportedExtensions(opts.extensions);
-    const dir = queryRoot(dirArg);
-    const checkGlobalDir = program.opts<GlobalOpts>().dir;
-    if (readWorkspace(dir, checkGlobalDir)) {
-      await runWorkspaceCheck(dir, checkGlobalDir);
+    // Never refreshes first: rebuilding would hide the drift this reports.
+    const { root: dir, scope } = await prepare(dirArg, { in: opts.in, refresh: false });
+    if (scope) {
+      await runWorkspaceCheck(dir, scope);
       return;
     }
     const engine = engineFrom();
@@ -486,7 +489,7 @@ program
     // Reads local session JSON only — no graph, no network. This is how a Cursor
     // user (no statusline) sees the numbers the Claude Code bar would show, and it
     // works offline.
-    const dir = queryRoot(dirArg);
+    const dir = dirArg === undefined ? nearestGraftRoot(process.cwd(), program.opts<GlobalOpts>().dir).root : resolve(dirArg);
     const s = latestSession(dir);
     if (opts.json) {
       console.log(JSON.stringify(s, null, 2));
@@ -500,10 +503,11 @@ program
   .description("Serve the graph over MCP (stdio) — exposes graft_find_code, graft_trace_calls, graft_find_all, graft_file_api, graft_repo_map and graft_check_freshness as tools")
   .argument(...DIR_ARG)
   .action(async (dirArg: string | undefined) => {
-    const dir = queryRoot(dirArg);
+    const contextDir = program.opts<GlobalOpts>().dir;
+    const cwd = process.cwd();
     const { startMcpServer } = await import("./mcp/server.js");
-    const globalOpts = program.opts<{ dir?: string }>();
-    startMcpServer(dir, globalOpts.dir, currentVersion);
+    if (dirArg === undefined) startMcpServer(nearestGraftRoot(cwd, contextDir).root, contextDir, currentVersion, cwd);
+    else startMcpServer(resolve(dirArg), contextDir, currentVersion);
   });
 
 program
@@ -515,7 +519,7 @@ program
   .argument(...DIR_ARG)
   .option("--direction <in|out>", 'edge direction: "in" = callers (default), "out" = callees')
   .option("-d, --depth <n>", 'walk transitively up to N hops for blast radius, or "all" for the full connected closure (default 1)')
-  .option("--in <path>", "narrow matches to nodes at or under this path prefix")
+  .option("--in <path>", "in a workspace: the repo, worktree or folder to search; in a repo: a path to narrow to")
   .option("--json", "output as JSON")
   .option(...NO_REFRESH_FLAG)
   .action(
@@ -524,27 +528,12 @@ program
       dirArg: string | undefined,
       opts: { direction?: string; depth?: string; in?: string; json?: boolean; refresh?: boolean },
     ) => {
-      const dir = queryRoot(dirArg);
-      await refreshBefore(dir, opts);
-      const globalOpts = program.opts<{ dir?: string }>();
-      if (!opts.json && readWorkspace(dir, globalOpts.dir)) {
-        runWorkspaceCallers(dir, globalOpts.dir, symbol, {
-          direction: opts.direction === "out" ? "out" : "in",
-          depth: opts.depth
-            ? (/^(all|full|max)$/i.test(opts.depth) ? Number.POSITIVE_INFINITY : Number(opts.depth))
-            : undefined,
-          in: opts.in,
-        });
-        return;
-      }
-      const { runCallersCommand } = await import("./graph/traverse-cli.js");
-      runCallersCommand(symbol, dir, {
-        direction: opts.direction,
-        depth: opts.depth,
-        in: opts.in,
-        json: opts.json,
-        globalDir: globalOpts.dir,
-      });
+      const { runCallersCommand, resolveDepth, resolveDirection } = await import("./graph/traverse-cli.js");
+      const direction = resolveDirection(opts.direction);
+      const depth = resolveDepth(opts.depth);
+      const { root, contextDir, scope } = await prepare(dirArg, opts);
+      if (scope) runWorkspaceCallers(root, scope, symbol, { direction, depth, json: opts.json });
+      else runCallersCommand(symbol, root, { ...opts, globalDir: contextDir });
     },
   );
 
@@ -555,7 +544,7 @@ program
   .argument(...DIR_ARG)
   .option("-i, --ignore-case", "case-insensitive match")
   .option("--fixed", "treat pattern as a literal string, not a regex")
-  .option("--in <path>", "narrow to files at or under this path prefix")
+  .option("--in <path>", "in a workspace: the repo, worktree or folder to search; in a repo: a path to narrow to")
   .option("--json", "output as JSON")
   .option(...NO_REFRESH_FLAG)
   .action(
@@ -564,23 +553,13 @@ program
       dirArg: string | undefined,
       opts: { ignoreCase?: boolean; fixed?: boolean; in?: string; json?: boolean; refresh?: boolean },
     ) => {
-      const dir = queryRoot(dirArg);
-      await refreshBefore(dir, opts);
-      const globalOpts = program.opts<{ dir?: string }>();
-      if (readWorkspace(dir, globalOpts.dir)) {
-        runWorkspaceGrep(dir, globalOpts.dir, pattern, {
-          ignoreCase: opts.ignoreCase, fixed: opts.fixed, json: opts.json,
-        });
+      const { root, contextDir, scope } = await prepare(dirArg, opts);
+      if (scope) {
+        runWorkspaceGrep(root, scope, pattern, opts);
         return;
       }
       const { runGrepCommand } = await import("./search/grep-cli.js");
-      runGrepCommand(pattern, dir, {
-        ignoreCase: opts.ignoreCase,
-        fixed: opts.fixed,
-        in: opts.in,
-        json: opts.json,
-        globalDir: globalOpts.dir,
-      });
+      runGrepCommand(pattern, root, { ...opts, globalDir: contextDir });
     },
   );
 
@@ -591,12 +570,10 @@ program
   )
   .argument(...DIR_ARG)
   .option("--max-dirs <n>", "max directory entries shown, rest counted into dropped (default 16)")
+  .option("--in <path>", "in a workspace: the repo, worktree or folder to search; in a repo: a path to narrow to")
   .option("--json", "output as JSON")
   .option(...NO_REFRESH_FLAG)
-  .action(async (dirArg: string | undefined, opts: { json?: boolean; maxDirs?: string; refresh?: boolean }) => {
-    const dir = queryRoot(dirArg);
-    const root = resolve(dir);
-    const globalOpts = program.opts<{ dir?: string }>();
+  .action(async (dirArg: string | undefined, opts: { in?: string; json?: boolean; maxDirs?: string; refresh?: boolean }) => {
     let maxDirsW: number | undefined;
     if (opts.maxDirs !== undefined) {
       const n = parseInt(opts.maxDirs, 10);
@@ -607,20 +584,26 @@ program
       }
       maxDirsW = n;
     }
-    await refreshBefore(dir, opts); // after arg validation: a bad flag shouldn't cost a rebuild
-    if (!opts.json && readWorkspace(root, globalOpts.dir)) {
-      runWorkspaceMap(root, globalOpts.dir, { maxDirs: maxDirsW });
+    // After arg validation: a bad flag shouldn't cost a rebuild.
+    const { root, contextDir, scope } = await prepare(dirArg, opts);
+    if (scope) {
+      runWorkspaceMap(root, scope, { maxDirs: maxDirsW, json: opts.json });
       return;
     }
     const { buildRepoMap, formatRepoMap } = await import("./graph/map.js");
-    const contextDir = contextDirFor(root, globalOpts.dir);
-    const graph = loadGraphCached(contextDir);
+    const graph = loadGraphCached(contextDirFor(root, contextDir));
     if (!graph) {
       console.error("✗ no graph — run graft build first");
       process.exit(1);
       return;
     }
-    const map = buildRepoMap(graph, { maxDirs: maxDirsW });
+    let map;
+    try {
+      map = buildRepoMap(graph, { maxDirs: maxDirsW, in: opts.in });
+    } catch (err) {
+      console.error(`✗ ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
     if (opts.json) {
       console.log(JSON.stringify(map, null, 2));
       return;
@@ -673,7 +656,14 @@ program
       else console.error(`${w.action === "unchanged" ? "·" : "✓"} ${shown} (${w.action})`);
     }
     for (const a of AGENTS) if (ids.includes(a.id) && a.note && opts.mcp) console.error(`· ${a.note}`);
-    if (!hasGraftIndex(repo)) console.error("next: run graft build");
+    let built = hasGraftIndex(repo);
+    if (isWorkspaceBuildRoot(repo)) {
+      const only = readWorkspace(repo)?.only;
+      const action = writeWorkspace(repo, only);
+      console.error(`${action === "unchanged" ? "·" : "✓"} ${relative(repo, workspacePath(repo))} (${action}): marks this folder as a workspace`);
+      built = workspaceRepos(repo, only).some((r) => hasGraftIndex(join(repo, r)));
+    }
+    if (!built) console.error("next: run graft build");
     if (writes.some((w) => w.action === "skipped-unparseable")) process.exitCode = 1;
   });
 

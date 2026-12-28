@@ -10,17 +10,18 @@ import {
   readWorkspace,
   writeWorkspace,
   loadWorkspaceGraphs,
-  coverageNote,
   migrationNote,
   splitWorkspace,
   federateAsk,
   federateCheck,
   federateCallers,
+  formatWorkspaceCallers,
   federateGrep,
   isWorkspaceBuildRoot,
   orderChildrenForBuild,
   filterChildren,
 } from "../src/graph/workspace.js";
+import { resolveScope, scopeNotes, type WorkspaceScope } from "../src/graph/workspace-scope.js";
 import { formatAsk } from "../src/ask/ask.js";
 import type { GraphV1 } from "../src/graph/types.js";
 
@@ -44,6 +45,9 @@ async function buildWorkspace(parent: string): Promise<{ children: string[]; mig
     await buildGraph(childDir);
   });
 }
+
+/** What a query at the workspace root searches, optionally narrowed. */
+const at = (parent: string, inPath?: string): WorkspaceScope => resolveScope(parent, { in: inPath });
 
 const REPOS = {
   repoA: { "a.ts": "export function alphaHandler() { return helperThing(); }\nfunction helperThing() { return 1; }\n" },
@@ -86,11 +90,12 @@ test("child built via parent is byte-identical to building it standalone", async
   rmSync(p, { recursive: true, force: true });
 });
 
-test("workspace.json lists both children; parent holds no mega-graph", async () => {
+test("workspace.json is a marker with no repo list; parent holds no mega-graph", async () => {
   const p = workspaceFx(REPOS);
   await buildWorkspace(p);
   const ws = readWorkspace(p);
-  assert.deepEqual(ws, { version: 1, children: ["repoA", "repoB"] });
+  assert.deepEqual(ws, { version: 2 });
+  assert.equal(readFileSync(join(contextDirFor(p), "workspace.json"), "utf8"), '{\n  "version": 2\n}\n');
   // Parent graft holds ONLY workspace.json — no .graph/wiring.json.
   assert.equal(existsSync(wiringPath(contextDirFor(p))), false);
   assert.equal(existsSync(join(contextDirFor(p), "workspace.json")), true);
@@ -100,7 +105,7 @@ test("workspace.json lists both children; parent holds no mega-graph", async () 
 test("ask at the parent federates hits from both children, labeled <child>/", async () => {
   const p = workspaceFx(REPOS);
   await buildWorkspace(p);
-  const r = federateAsk(p, undefined, "handler", { limit: 8 });
+  const r = federateAsk(p, at(p), "handler", { limit: 8 });
   const text = formatAsk(r);
   assert.ok(text.includes("[repoA/]"), `expected repoA label:\n${text}`);
   assert.ok(text.includes("[repoB/]"), `expected repoB label:\n${text}`);
@@ -129,7 +134,7 @@ test("workspace ask applies file-first selection after cross-repo fusion", async
   });
   try {
     await buildWorkspace(p);
-    const r = federateAsk(p, undefined, "quartz", {
+    const r = federateAsk(p, at(p), "quartz", {
       limit: 8,
       graphRank: false,
       fileTopLock: false,
@@ -168,17 +173,17 @@ test("default file-aware fusion locks the exact workspace top before projecting 
   });
   try {
     await buildWorkspace(p);
-    const baseline = federateAsk(p, undefined, "quartz", {
+    const baseline = federateAsk(p, at(p), "quartz", {
       limit: 8,
       graphRank: false,
       fileTopLock: false,
     });
-    const a5 = federateAsk(p, undefined, "quartz", {
+    const a5 = federateAsk(p, at(p), "quartz", {
       limit: 8,
       graphRank: false,
       source: true,
     });
-    const explicitA5 = federateAsk(p, undefined, "quartz", {
+    const explicitA5 = federateAsk(p, at(p), "quartz", {
       limit: 8,
       graphRank: false,
       source: true,
@@ -256,7 +261,7 @@ test("file-union admission preserves the workspace baseline top-lock survivor se
   });
   try {
     await buildWorkspace(p);
-    const baseline = federateAsk(p, undefined, "alpha beta gamma", {
+    const baseline = federateAsk(p, at(p), "alpha beta gamma", {
       limit: 8,
       graphRank: false,
       fileTopLock: false,
@@ -264,7 +269,7 @@ test("file-union admission preserves the workspace baseline top-lock survivor se
     assert.ok(baseline.hits.every((hit) => hit.scope?.startsWith("repoStrong")));
     assert.ok(baseline.scopes?.alsoMatched.some((match) => match.scope === "repoDistributed"));
 
-    const a5 = federateAsk(p, undefined, "alpha beta gamma", {
+    const a5 = federateAsk(p, at(p), "alpha beta gamma", {
       limit: 8,
       graphRank: false,
     });
@@ -309,7 +314,7 @@ test("ask inside a single child = standalone (no federation scopes)", async () =
   rmSync(p, { recursive: true, force: true });
 });
 
-test("migration: mega-graph parent split → .graph removed, workspace.json written, exact note", async () => {
+test("migration: mega-graph parent split → .graph removed, workspace.json written", async () => {
   const p = workspaceFx(REPOS);
   // Pre-seed a hand-built combined mega-graph at the parent.
   const mega: GraphV1 = {
@@ -325,10 +330,17 @@ test("migration: mega-graph parent split → .graph removed, workspace.json writ
   assert.equal(existsSync(wiringPath(contextDirFor(p))), false); // mega-graph gone
   assert.equal(existsSync(join(contextDirFor(p), "workspace.json")), true);
 
-  assert.equal(
-    migrationNote(["repoA", "repoB"]),
-    "⚠ this folder contains 2 separate git repos — splitting: each repo now gets its own committable graft/ (repoA/graft/, repoB/graft/); the combined graph here is replaced by a workspace index. Queries from here now search all repos, fairly.",
-  );
+  assert.match(migrationNote(["repoA", "repoB"]), /contains 2 separate git repos/);
+  rmSync(p, { recursive: true, force: true });
+});
+
+test("a rebuild leaves everything else in the workspace's graft/ folder alone", async () => {
+  const p = workspaceFx(REPOS);
+  await buildWorkspace(p);
+  const mine = join(contextDirFor(p), "notes.md");
+  writeFileSync(mine, "mine\n");
+  await buildWorkspace(p);
+  assert.equal(readFileSync(mine, "utf8"), "mine\n");
   rmSync(p, { recursive: true, force: true });
 });
 
@@ -336,14 +348,14 @@ test("check federation: OK when all in sync, STALE + not-ok when a child drifts"
   const p = workspaceFx(REPOS);
   await buildWorkspace(p);
 
-  const fresh = await federateCheck(p);
+  const fresh = await federateCheck(p, at(p));
   assert.equal(fresh.ok, true);
   assert.ok(fresh.text.includes("repoA/: OK"));
   assert.ok(fresh.text.includes("repoB/: OK"));
 
   // Change repoA's code WITHOUT rebuilding → present-and-stale.
   writeFileSync(join(p, "repoA", "a.ts"), "export function alphaHandler() { return 99; }\nexport function newlyAdded() { return 0; }\n");
-  const drifted = await federateCheck(p);
+  const drifted = await federateCheck(p, at(p));
   assert.equal(drifted.ok, false);
   assert.ok(drifted.text.includes("repoA/: STALE"));
   rmSync(p, { recursive: true, force: true });
@@ -352,8 +364,9 @@ test("check federation: OK when all in sync, STALE + not-ok when a child drifts"
 test("callers federation resolves a symbol per child, grouped", async () => {
   const p = workspaceFx(REPOS);
   await buildWorkspace(p);
-  const { text, found } = federateCallers(p, undefined, "helperThing", {});
-  assert.equal(found, true);
+  const r = federateCallers(p, at(p), "helperThing");
+  assert.deepEqual(r.repos.map((x) => x.repo), ["repoA"]);
+  const text = formatWorkspaceCallers("helperThing", r);
   assert.ok(text.includes("## repoA/"));
   rmSync(p, { recursive: true, force: true });
 });
@@ -361,7 +374,7 @@ test("callers federation resolves a symbol per child, grouped", async () => {
 test("grep federation merges groups across children with child-prefixed paths", async () => {
   const p = workspaceFx(REPOS);
   await buildWorkspace(p);
-  const { result } = federateGrep(p, undefined, "Handler", { ignoreCase: true });
+  const { result } = federateGrep(p, at(p), "Handler", { ignoreCase: true });
   assert.ok(result.totalHits >= 2);
   const paths = result.groups.map((g) => g.path);
   assert.ok(paths.some((p) => p.startsWith("repoA/")));
@@ -378,13 +391,10 @@ test("one unbuilt child is surfaced, not silently skipped", async () => {
   // Simulate repoC never having been built.
   rmSync(contextDirFor(join(p, "repoC")), { recursive: true, force: true });
 
-  const wg = loadWorkspaceGraphs(p);
+  const wg = loadWorkspaceGraphs(p, at(p).chosen);
   assert.deepEqual(wg.loaded.map((l) => l.child), ["repoA", "repoB"]);
   assert.deepEqual(wg.missing, ["repoC"]);
-  assert.equal(
-    coverageNote(wg),
-    "2 of 3 workspace repos have graphs; run graft build to cover repoC",
-  );
+  assert.equal(scopeNotes(wg.missing, []), "not built: run graft build in repoC");
   rmSync(p, { recursive: true, force: true });
 });
 
@@ -398,13 +408,13 @@ test("federated ask: a junk-body-token child is gated out of the ranking, into a
   await buildWorkspace(p);
   // repoA genuinely matches all query terms (coverage 1.0); repoB matches only
   // the incidental body token "total" (coverage ~0.19) → below 0.25×best.
-  const r = federateAsk(p, undefined, "invoice total tax breakdown", { limit: 8 });
+  const r = federateAsk(p, at(p), "invoice total tax breakdown", { limit: 8 });
   const titles = r.hits.map((h) => h.title);
   assert.ok(titles.some((t) => t.startsWith("invoiceTotalTaxBreakdown")), "repoA genuine hit federates");
   assert.ok(!titles.some((t) => t.startsWith("renderPanel")), `junk hit must NOT federate:\n${titles.join("\n")}`);
   assert.ok(r.hits.every((h) => h.scope!.startsWith("repoA")), "only repoA federates");
   assert.deepEqual(r.scopes?.alsoMatched.map((m) => m.scope), ["repoB"], "junk child reported in alsoMatched");
-  const a5 = federateAsk(p, undefined, "invoice total tax breakdown", {
+  const a5 = federateAsk(p, at(p), "invoice total tax breakdown", {
     limit: 8,
     fileTopLock: true,
   });
@@ -421,23 +431,23 @@ test("federated ask: a junk-body-token child is gated out of the ranking, into a
 test("federated ask: a genuinely-shared query still federates both children", async () => {
   const p = workspaceFx(REPOS);
   await buildWorkspace(p);
-  const r = federateAsk(p, undefined, "handler", { limit: 8 });
+  const r = federateAsk(p, at(p), "handler", { limit: 8 });
   const scopeSet = new Set(r.hits.map((h) => h.scope!.split("/")[0]));
   assert.ok(scopeSet.has("repoA") && scopeSet.has("repoB"), "both children federate a shared term");
   rmSync(p, { recursive: true, force: true });
 });
 
-test("federated ask: --in <child> narrows to that child; --in <unknown> errors listing repos", async () => {
+test("federated ask: --in <child> narrows to that child; --in <unknown> errors", async () => {
   const p = workspaceFx(REPOS);
   await buildWorkspace(p);
-  const scoped = federateAsk(p, undefined, "handler", { limit: 8, in: "repoA" });
+  const scoped = federateAsk(p, at(p, "repoA"), "handler", { limit: 8 });
   assert.ok(scoped.hits.length > 0);
   assert.ok(scoped.hits.every((h) => h.scope!.startsWith("repoA")), "--in repoA excludes repoB");
   // trailing slash tolerated, same as single-repo --in
-  assert.ok(federateAsk(p, undefined, "handler", { in: "repoA/" }).hits.every((h) => h.scope!.startsWith("repoA")));
+  assert.ok(federateAsk(p, at(p, "repoA/"), "handler").hits.every((h) => h.scope!.startsWith("repoA")));
   assert.throws(
-    () => federateAsk(p, undefined, "handler", { in: "nope" }),
-    /no workspace repo "nope".*repoA.*repoB/s,
+    () => at(p, "nope"),
+    /no repo or folder "nope" in this workspace/,
   );
   rmSync(p, { recursive: true, force: true });
 });
@@ -453,10 +463,10 @@ test("federated ask: explicit --in <weak child> bypasses the cross-child gate (f
   });
   await buildWorkspace(p);
   // Unscoped: repoJunk is gated to alsoMatched (documents the hint the user follows).
-  const unscoped = federateAsk(p, undefined, "scrollbar overlay position", { limit: 8 });
+  const unscoped = federateAsk(p, at(p), "scrollbar overlay position", { limit: 8 });
   assert.ok(unscoped.scopes?.alsoMatched.some((m) => m.scope === "repoJunk"), "junk reported in alsoMatched");
   // Following the hint: --in repoJunk returns repoJunk's own (weak) hits.
-  const scoped = federateAsk(p, undefined, "scrollbar overlay position", { limit: 8, in: "repoJunk" });
+  const scoped = federateAsk(p, at(p, "repoJunk"), "scrollbar overlay position", { limit: 8 });
   assert.ok(scoped.hits.length > 0, "explicit --in on a gate-weak child must not return empty");
   assert.ok(scoped.hits.every((h) => h.scope!.startsWith("repoJunk")), "--in repoJunk stays in repoJunk");
   rmSync(p, { recursive: true, force: true });
@@ -470,7 +480,7 @@ for (const padN of [0, 200]) {
       repoJunk: { "m.ts": "export function drawFrame() { const position = 0; return position; }\nfunction helper() { return 1; }\n", ...strongPad },
     });
     await buildWorkspace(p);
-    const r = federateAsk(p, undefined, "scrollbar overlay position", { limit: 8 });
+    const r = federateAsk(p, at(p), "scrollbar overlay position", { limit: 8 });
     const titles = r.hits.map((h) => h.title);
     assert.ok(titles.some((t) => t.startsWith("scrollbarOverlay")), "name-match child federates");
     assert.ok(!titles.some((t) => t.startsWith("drawFrame")), `body-only junk must NOT federate:\n${titles.join("\n")}`);
@@ -487,7 +497,7 @@ test("strength gate: 3-child payment/gateway/refund — strong + mid federate, i
     repoJunk: { "m.ts": "export function renderList() { const gateway = 0; return gateway; }\n", "pad.ts": pad(25) },
   });
   await buildWorkspace(p);
-  const r = federateAsk(p, undefined, "payment gateway refund", { limit: 8 });
+  const r = federateAsk(p, at(p), "payment gateway refund", { limit: 8 });
   const scopes = new Set(r.hits.map((h) => h.scope!.split("/")[0]));
   assert.ok(scopes.has("repoStrong") && scopes.has("repoMid"), "genuine name matches federate");
   assert.ok(!scopes.has("repoJunk"), "incidental-var junk excluded from the ranking");
@@ -503,7 +513,7 @@ test("strength gate: a legit COMMON-term (low-idf) name match is NOT overcorrect
     repoOther: { "m.ts": "export function unrelatedThing() { return 0; }\n", "pad.ts": pad(25) },
   });
   await buildWorkspace(p);
-  const r = federateAsk(p, undefined, "config loader", { limit: 8 });
+  const r = federateAsk(p, at(p), "config loader", { limit: 8 });
   assert.ok(r.hits.some((h) => h.scope!.startsWith("repoConfig")), "real partial-relevance (low-idf name hit) must still federate");
   rmSync(p, { recursive: true, force: true });
 });
@@ -518,7 +528,7 @@ for (const [kind, junkFiles] of [
       repoJunk: { ...junkFiles, "pad.ts": pad(25) },
     });
     await buildWorkspace(p);
-    const r = federateAsk(p, undefined, "payment gateway refund", { limit: 8 });
+    const r = federateAsk(p, at(p), "payment gateway refund", { limit: 8 });
     assert.ok(r.hits[0]?.title.startsWith("paymentGatewayRefund"), `strong repo's real hit must be #1, got: ${r.hits[0]?.title}`);
     assert.ok(!r.hits.some((h) => h.scope!.startsWith("repoJunk")), "coincidental path-name junk must NOT federate");
     assert.ok(r.scopes?.alsoMatched.some((m) => m.scope === "repoJunk"), "junk reported in alsoMatched");
@@ -531,8 +541,11 @@ test("readWorkspace: rejects foreign/invalid json as not-a-workspace", () => {
   mkdirSync(contextDirFor(p), { recursive: true });
   writeFileSync(join(contextDirFor(p), "workspace.json"), "{}");
   assert.equal(readWorkspace(p), null);
-  writeWorkspace(p, { version: 1, children: ["x", "a"] });
-  assert.deepEqual(readWorkspace(p), { version: 1, children: ["a", "x"] });
+  // Version 1 listed the repos. The list is ignored; the filter still counts.
+  writeFileSync(join(contextDirFor(p), "workspace.json"), JSON.stringify({ version: 1, children: ["x"], only: ["a"] }));
+  assert.deepEqual(readWorkspace(p), { version: 2, only: ["a"] });
+  assert.equal(writeWorkspace(p, ["a"]), "updated");
+  assert.equal(writeWorkspace(p, ["a"]), "unchanged");
   rmSync(p, { recursive: true, force: true });
 });
 
@@ -555,11 +568,10 @@ test("build order: main checkouts before linked worktrees, so a worktree can see
     "app_wtr/feature--fix",
     "lib_wtr/alpha-branch",
   ]);
-  // splitWorkspace builds in that order but still writes workspace.json sorted.
+  // splitWorkspace builds in that order.
   const built: string[] = [];
-  const { children } = await splitWorkspace(parent, undefined, async (_dir, name) => { built.push(name); });
+  await splitWorkspace(parent, undefined, async (_dir, name) => { built.push(name); });
   assert.deepEqual(built, ["app_wtr/release_git", "lib_wtr/zeta_git", "app_wtr/feature--feat", "app_wtr/feature--fix", "lib_wtr/alpha-branch"]);
-  assert.deepEqual(readWorkspace(parent)!.children, [...children].sort());
   rmSync(parent, { recursive: true, force: true });
 });
 
@@ -580,7 +592,6 @@ test("--only-dir at a workspace root: builds only the matching repos and persist
   assert.deepEqual([...first.children].sort(), ["grp_wtr/branch", "grp_wtr/main_git", "repoA"]);
   assert.ok(!built.includes("other"), "the excluded repo was never built");
   const ws = readWorkspace(parent)!;
-  assert.deepEqual(ws.children, ["grp_wtr/branch", "grp_wtr/main_git", "repoA"]);
   assert.deepEqual(ws.only, ["grp_wtr", "repoA"]);
   // A later plain build (no flag) keeps the persisted set instead of rediscovering `other`.
   built.length = 0;

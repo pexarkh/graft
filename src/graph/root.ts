@@ -16,6 +16,7 @@
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { contextDirFor } from "../context/node-file.js";
+import { mainWorktreeRoot } from "./seed.js";
 import { wiringPath } from "./write.js";
 import { workspacePath } from "./workspace.js";
 
@@ -31,13 +32,21 @@ export interface RootResolution {
   levels: number;
 }
 
-/** The nearest ancestor of `start` (inclusive) that holds a graft index, else `start`. */
+/**
+ * The nearest ancestor of `start` (inclusive) that holds a graft index, else `start`.
+ *
+ * An unbuilt linked worktree inside a built repo stops the walk: the graph above it
+ * describes the main checkout's branch, not the code being worked on. A workspace
+ * above is fine, since it searches the worktree itself.
+ */
 export function nearestGraftRoot(start: string, override?: string): RootResolution {
   const from = resolve(start);
   if (override) return { root: from, levels: 0 };
+  let worktree: RootResolution | null = null;
   let dir = from;
   for (let levels = 0; ; levels++) {
-    if (hasGraftIndex(dir)) return { root: dir, levels };
+    if (hasGraftIndex(dir)) return worktree && !existsSync(workspacePath(dir)) ? worktree : { root: dir, levels };
+    if (!worktree && mainWorktreeRoot(dir)) worktree = { root: dir, levels };
     const up = dirname(dir);
     if (up === dir) return { root: from, levels: 0 }; // hit the filesystem root, nothing indexed
     dir = up;

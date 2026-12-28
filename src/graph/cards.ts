@@ -22,7 +22,7 @@ import type { GraphV1, NodeV1 } from "./types.js";
 import { CACHE_DIR, readNodes } from "../context/node-file.js";
 import { GRAPH_DIR } from "./write.js";
 
-const INDEX_FILE = "INDEX.md";
+export const INDEX_FILE = "INDEX.md";
 /** Where a root-level file card goes when `graft/<stem>.md` is already a concept
  * node (same stem as a slug — Laravel `server.php` vs a "Server" concept). */
 const ROOT_CARD_DIR = "_root";
@@ -190,17 +190,19 @@ export function writeCards(graph: GraphV1, outDir: string): CardStats {
     files.push({ card: relPosix(outDir, cardPath), path: sourcePath, symbols: symbols.length });
   }
 
-  let pruned = 0;
-  for (const existing of listExistingCards(outDir)) {
-    if (!written.has(existing)) {
-      rmSync(existing);
-      pruned++;
-    }
-  }
-  pruneEmptyDirs(outDir);
+  const pruned = pruneCards(outDir, written);
 
   files.sort((a, b) => a.card.localeCompare(b.card));
   return { written: written.size, pruned, files };
+}
+
+/** Remove every card not in `keep`, and the folders that leaves empty. */
+export function pruneCards(outDir: string, keep: ReadonlySet<string> = new Set()): number {
+  if (!existsSync(outDir)) return 0;
+  const gone = listExistingCards(outDir).filter((card) => !keep.has(card));
+  for (const card of gone) rmSync(card);
+  pruneEmptyDirs(outDir);
+  return gone.length;
 }
 
 /**

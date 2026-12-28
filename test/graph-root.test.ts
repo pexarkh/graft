@@ -54,6 +54,17 @@ test("the NEAREST root wins — a built child inside a workspace parent, not the
   assert.deepEqual(nearestGraftRoot(deep), { root: child, levels: 1 }, "must stop at the child, not federate at the parent");
 });
 
+test("an unbuilt linked worktree inside a built repo is not answered from the main checkout's graph", () => {
+  const repo = builtRepo(tmpRepo("root-worktree"));
+  const gitdir = join(repo, ".git", "worktrees", "w");
+  mkdirSync(gitdir, { recursive: true });
+  writeFileSync(join(gitdir, "commondir"), "../..\n");
+  const wt = join(repo, "trees", "w");
+  mkdirSync(join(wt, "src"), { recursive: true });
+  writeFileSync(join(wt, ".git"), `gitdir: ${gitdir}\n`);
+  assert.deepEqual(nearestGraftRoot(join(wt, "src")), { root: wt, levels: 1 });
+});
+
 test("nothing indexed anywhere above → the start dir, so `build` in a fresh repo still means here", () => {
   const fresh = tmpRepo("root-none");
   const deep = join(fresh, "a", "b");

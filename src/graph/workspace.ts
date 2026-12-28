@@ -1,32 +1,35 @@
 /**
- * Workspace federation — a "workspace" is a parent directory that holds two or
- * more immediate git-repo children and has no source graph of its own. Instead
- * of one mega-graph pooling every repo, each child keeps its OWN committable
- * `graft/` (byte-identical to building that child standalone), and the parent
- * holds a single `graft/workspace.json` index:
+ * Workspace federation — a "workspace" is a folder with no `.git` of its own and at
+ * least two git repos below it, at any depth. Each repo keeps its OWN `graft/`,
+ * identical to building that repo standalone; the folder holds only a marker,
+ * `graft/workspace.json`:
  *
- *   { "version": 1, "children": ["repoA", "repoB"] }
+ *   { "version": 2 }
  *
- * Queries run at the parent federate across the children: `ask` fuses every
- * child's ranked hits with `fuseScopes`, reciprocal-rank fusion, so the big
- * repo can't drown the small one. Scopes INSIDE one repo no longer take that
+ * The marker says "this is a workspace" and lists no repos: they are found by
+ * scanning at query time, so a new or deleted checkout is noticed without a
+ * command. Which of them a query searches is decided in `workspace-scope.ts`.
+ *
+ * `ask` fuses the repos' ranked hits with `fuseScopes`, reciprocal-rank fusion, so
+ * the big repo can't drown the small one. Scopes INSIDE one repo no longer take that
  * path — they share corpus statistics and a normalization denominator, so they
- * are combined by score (see `ask/fuse.ts`). Separate child repositories have
+ * are combined by score (see `ask/fuse.ts`). Separate repositories have
  * no such shared scale, which is exactly the case rank fusion is for.
- * `grep`/`map`/`check`/`callers` run per child and merge, always labeled
- * `<child>/`.
+ * `grep`/`map`/`check`/`callers`/`skeleton` run per repo and merge, always labeled
+ * `<repo>/`.
  *
- * This module owns the pure/core pieces (the format, its readers/writers, graph
- * loading, and the federated command bodies that return renderable data). The
- * CLI print/exit wrappers and the per-child build orchestration live in
- * `workspace-cli.ts`; `mcp/tools.ts` calls the federate* functions directly.
+ * This module owns the marker, graph loading, and the federated command bodies that
+ * return renderable data. The CLI print/exit wrappers and the per-repo build
+ * orchestration live in `workspace-cli.ts`; `mcp/tools.ts` calls the federate*
+ * functions directly.
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { contextDirFor } from "../context/node-file.js";
+import { CACHE_DIR, contextDirFor } from "../context/node-file.js";
+import { INDEX_FILE, pruneCards } from "./cards.js";
 import { checkGraph } from "./check.js";
 import { loadGraphCached } from "./load.js";
-import { buildRepoMap, formatRepoMap } from "./map.js";
+import { buildRepoMap, formatRepoMap, type RepoMap } from "./map.js";
 import { discoverWorkspaceChildren, pathUnderPrefix } from "./scopes.js";
 import {
   callersSavings,
@@ -34,14 +37,17 @@ import {
   hitLine,
   looseNoteFor,
 } from "./traverse-cli.js";
-import { edgeWalk, resolveSymbol, type Direction } from "./traverse.js";
-import { wiringPath } from "./write.js";
-import type { GraphV1 } from "./types.js";
+import { edgeWalk, resolveSymbol, type Direction, type EdgeHit } from "./traverse.js";
+import { notBuilt, scopeNotes, workspaceRelative, type WorkspaceScope } from "./workspace-scope.js";
+import { GRAPH_DIR, wiringPath } from "./write.js";
+import type { GraphV1, NodeV1 } from "./types.js";
 import {
   ask,
+  skeleton,
   type AskHit,
   type AskRankingMetadata,
   type AskResult,
+  type SkeletonResult,
 } from "../ask/ask.js";
 import {
   fileFirstRoundRobin,
@@ -52,12 +58,9 @@ import { grepGraph, type GrepGroup, type GrepResult } from "../search/grep.js";
 import { formatGrepResult, zeroHitNote } from "../search/grep-cli.js";
 import { withSavings, type Savings } from "../context/savings.js";
 
-/** The parent index written to `<parent>/graft/workspace.json`. Nodes/edges
- * never live at the parent — they live in each child's own `graft/`. */
-export interface WorkspaceV1 {
-  version: 1;
-  /** Root-relative paths (any depth, posix separators) of child git repos, sorted. */
-  children: string[];
+/** The marker written to `<workspace>/graft/workspace.json`. */
+export interface WorkspaceV2 {
+  version: 2;
   /** `--only-dir` prefixes the build was narrowed to, when it was. Persisted so a
    * later plain `graft build` here rebuilds the same set instead of silently
    * discovering (and paying for) every other repo in the folder. */
@@ -71,28 +74,32 @@ export function workspacePath(root: string, override?: string): string {
   return join(contextDirFor(root, override), WORKSPACE_FILE);
 }
 
-/** Read the workspace index, or null when the parent has none (not a workspace,
- * or unparseable/foreign json — treated the same as absent). */
-export function readWorkspace(root: string, override?: string): WorkspaceV1 | null {
+/** Read the marker, or null when `root` has none (not a workspace, or
+ * unparseable/foreign json — treated the same as absent). Version 1 also listed the
+ * repos; that list is ignored. */
+export function readWorkspace(root: string, override?: string): WorkspaceV2 | null {
   const path = workspacePath(root, override);
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<WorkspaceV1>;
-    if (parsed.version !== 1 || !Array.isArray(parsed.children)) return null;
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as { version?: unknown; only?: unknown };
+    if (parsed.version !== 1 && parsed.version !== 2) return null;
     const only = Array.isArray(parsed.only) ? parsed.only.map(String) : undefined;
-    return { version: 1, children: parsed.children.map(String), ...(only?.length ? { only } : {}) };
+    return { version: 2, ...(only?.length ? { only } : {}) };
   } catch {
     return null;
   }
 }
 
-/** Write the workspace index, sorting children for a stable, minimal git diff. */
-export function writeWorkspace(root: string, ws: WorkspaceV1, override?: string): string {
-  const dir = contextDirFor(root, override);
-  mkdirSync(dir, { recursive: true });
-  const path = join(dir, WORKSPACE_FILE);
-  const sorted: WorkspaceV1 = { version: 1, children: [...ws.children].sort(), ...(ws.only?.length ? { only: [...ws.only].sort() } : {}) };
-  writeFileSync(path, JSON.stringify(sorted, null, 2) + "\n");
-  return path;
+/** Write the marker, unless it already says this. Only `graft init` and
+ * `graft build` call it, and only at a workspace root. */
+export function writeWorkspace(root: string, only?: string[], override?: string): "created" | "updated" | "unchanged" {
+  const path = workspacePath(root, override);
+  const marker: WorkspaceV2 = { version: 2, ...(only?.length ? { only: [...only].sort() } : {}) };
+  const text = JSON.stringify(marker, null, 2) + "\n";
+  const existed = existsSync(path);
+  if (existed && readFileSync(path, "utf8") === text) return "unchanged";
+  mkdirSync(contextDirFor(root, override), { recursive: true });
+  writeFileSync(path, text);
+  return existed ? "updated" : "created";
 }
 
 /** A parent is a workspace BUILD target when it has no own `.git` and ≥2 git
@@ -111,23 +118,22 @@ export function hasMegaGraph(root: string, override?: string): boolean {
   return existsSync(wiringPath(contextDirFor(root, override)));
 }
 
-/** The EXACT split warning printed once, when a mega-graph parent is first
- * built as a workspace. Templated on the child list so it names the real repos. */
+/** Printed once, when a folder with an old combined graph is built as a workspace. */
 export function migrationNote(children: string[]): string {
-  const dirs = children.map((c) => `${c}/graft/`).join(", ");
   return (
-    `⚠ this folder contains ${children.length} separate git repos — splitting: ` +
-    `each repo now gets its own committable graft/ (${dirs}); the combined graph ` +
-    `here is replaced by a workspace index. Queries from here now search all repos, fairly.`
+    `⚠ this folder contains ${children.length} separate git repos: each now gets its own graft/, ` +
+    `and the combined graph here is removed.`
   );
 }
 
-/** Remove the parent's entire `graft/` tree — the mega-graph, its `.cache`, and
- * any stale cards — so after `writeWorkspace` the parent holds ONLY
- * workspace.json. Child graphs live in sibling `<child>/graft/`, never under
- * this dir, so they are untouched. */
-export function clearParentGraft(root: string, override?: string): void {
-  rmSync(contextDirFor(root, override), { recursive: true, force: true });
+/** Remove an old combined graph from the workspace's own `graft/`: the graph, its
+ * caches, its cards and the index of them. Anything else there stays. */
+export function clearMegaGraph(root: string, override?: string): void {
+  const dir = contextDirFor(root, override);
+  rmSync(join(dir, GRAPH_DIR), { recursive: true, force: true });
+  rmSync(join(dir, CACHE_DIR), { recursive: true, force: true });
+  rmSync(join(dir, INDEX_FILE), { force: true });
+  pruneCards(dir);
 }
 
 export interface LoadedChild {
@@ -136,23 +142,17 @@ export interface LoadedChild {
 }
 
 export interface WorkspaceGraphs {
-  /** Children (from workspace.json when present, else discovered) that have a
-   * built graph, in sorted child order. */
+  /** Chosen repos that have a built graph, in sorted order. */
   loaded: LoadedChild[];
-  /** Listed children with no built graph yet — surfaced, never silently skipped. */
+  /** Chosen repos with no built graph — surfaced, never silently skipped. */
   missing: string[];
 }
 
-/** Load each child's graph via `loadGraphCached`. Children come from
- * workspace.json when present, otherwise from live git-child discovery (a
- * not-yet-built workspace). A child without a built graph is counted into
- * `missing`, not dropped. */
-export function loadWorkspaceGraphs(root: string, override?: string): WorkspaceGraphs {
-  const ws = readWorkspace(root, override);
-  const children = (ws ? ws.children : discoverWorkspaceChildren(root)).slice().sort();
+/** Load the graphs of the chosen repos, and of no other. */
+export function loadWorkspaceGraphs(root: string, chosen: readonly string[]): WorkspaceGraphs {
   const loaded: LoadedChild[] = [];
   const missing: string[] = [];
-  for (const child of children) {
+  for (const child of chosen) {
     const graph = loadGraphCached(contextDirFor(join(root, child)));
     if (graph) loaded.push({ child, graph });
     else missing.push(child);
@@ -160,13 +160,13 @@ export function loadWorkspaceGraphs(root: string, override?: string): WorkspaceG
   return { loaded, missing };
 }
 
-/** "2 of 3 workspace repos have graphs; run graft build to cover repoC" — the
- * coverage line federated commands append when some listed child is unbuilt.
- * Empty string when every child has a graph. */
-export function coverageNote(g: WorkspaceGraphs): string {
-  if (g.missing.length === 0) return "";
-  const total = g.loaded.length + g.missing.length;
-  return `${g.loaded.length} of ${total} workspace repos have graphs; run graft build to cover ${g.missing.join(", ")}`;
+/** {@link loadWorkspaceGraphs} for a query, which needs at least one graph. */
+function loadForQuery(root: string, scope: WorkspaceScope): WorkspaceGraphs & { notes: string } {
+  const wg = loadWorkspaceGraphs(root, scope.chosen);
+  if (wg.loaded.length === 0) {
+    throw new Error(scope.chosen.length > 0 ? notBuilt(wg.missing) : "this workspace has no repos to search");
+  }
+  return { ...wg, notes: scopeNotes(wg.missing, scope.skipped) };
 }
 
 /** Prefix a hit pointer with its child dir so a `path:span` (or concept path
@@ -193,9 +193,6 @@ export interface FederateAskOptions {
   source?: boolean;
   full?: boolean;
   graphRank?: boolean;
-  /** Narrow to one child (`repoA`) or a sub-scope within it (`repoA/backend`).
-   * A prefix matching NO child throws, listing the repos. */
-  in?: string;
   /** @internal File-level child RRF plus an exact workspace baseline top lock. */
   fileTopLock?: boolean;
 }
@@ -244,35 +241,18 @@ interface ChildRun {
  */
 export function federateAsk(
   root: string,
-  override: string | undefined,
+  scope: WorkspaceScope,
   query: string,
   opts: FederateAskOptions = {},
 ): AskResult {
-  const wg = loadWorkspaceGraphs(root, override);
+  const wg = loadForQuery(root, scope);
   const limit = opts.limit ?? 8;
   const fileTopLock = opts.fileTopLock ?? true;
-
-  // `--in` scopes to a single child (and, past the child path, a sub-scope
-  // within it). A prefix naming no known child at all is a caller mistake.
-  let onlyChild: string | undefined;
-  let childIn: string | undefined;
-  if (opts.in) {
-    const prefix = opts.in.replace(/\/+$/, "");
-    const allChildren = [...wg.loaded.map((l) => l.child), ...wg.missing].sort();
-    // Longest child that is a segment-prefix of `--in`: children can be nested
-    // paths (`a_wtr/repo`), so the first segment alone is not the repo name.
-    const name = allChildren.filter((c) => pathUnderPrefix(prefix, c)).sort((a, b) => b.length - a.length)[0];
-    if (!name) {
-      throw new Error(`no workspace repo "${prefix}" - repos: ${allChildren.join(", ")}`);
-    }
-    onlyChild = name;
-    childIn = prefix.length > name.length ? prefix.slice(name.length + 1) : undefined;
-  }
+  const onlyChild = scope.chosen.length === 1;
 
   // Pass 1: run each child's ask; keep its hits + RAW top-hit coverage.
   const runs: ChildRun[] = [];
   for (const { child } of wg.loaded) {
-    if (onlyChild && child !== onlyChild) continue;
     let r: AskResult;
     try {
       // Over-fetch per child so cross-child fusion has enough candidates to
@@ -282,15 +262,16 @@ export function federateAsk(
         source: opts.source,
         full: opts.full,
         graphRank: opts.graphRank,
-        in: childIn,
+        in: scope.inner,
         // The parent owns the final cross-repo ranking. Selecting inside each
         // child would be undone by fusion and could truncate a hybrid list.
         fileFirst: false,
         fileComplement: fileTopLock,
         includeRankingMetadata: fileTopLock,
       });
-    } catch {
-      continue; // corrupt child, or a sub-scope --in matching nothing here
+    } catch (err) {
+      if (onlyChild) throw err; // e.g. an `in` path with nothing indexed under it
+      continue; // one corrupt repo must not take the others' answer down
     }
     if (r.hits.length === 0) continue;
     const topGroup = r.ranking?.groups[0];
@@ -317,7 +298,7 @@ export function federateAsk(
   // alsoMatched. Both floors are absolute + scale-invariant (see their docs).
   // The gate is a cross-child FAIRNESS mechanism: it stops a weak body-token
   // collision in one repo from federating beside another repo's genuine hits.
-  // An explicit `--in <child>` removes all cross-child competition — the caller
+  // A search of one repo has no cross-child competition — the caller
   // has already chosen the scope — so the gate must NOT apply there, or the
   // `also matched: <child> — narrow with --in <child>` hint would lead to an
   // empty result for exactly the weak child it points at. With `onlyChild` set,
@@ -491,7 +472,7 @@ export function federateAsk(
       limit,
     );
     const unmatched = [...fileFused.alsoMatched, ...gatedOut];
-    const note = coverageNote(wg);
+    const note = wg.notes;
     const result: AskResult = {
       query,
       mode: hits.length ? "lexical" : "empty",
@@ -511,7 +492,7 @@ export function federateAsk(
         alsoMatched: unmatched.filter((match) => !federatedSet.has(match.scope)),
       };
     } else {
-      result.note = `no matching nodes across ${wg.loaded.length} workspace repo(s) — try different words, or \`graft build\` at a child`;
+      result.note = `no matching nodes across ${wg.loaded.length} workspace repo(s) — try different words`;
     }
     if (note) result.note = result.note ? `${result.note}\n${note}` : note;
     return result;
@@ -552,13 +533,13 @@ export function federateAsk(
   const hits = fileFirstRoundRobin(rankedHits, limit);
 
   const alsoMatched = [...fused.alsoMatched, ...gatedOut];
-  const note = coverageNote(wg);
+  const note = wg.notes;
   const result: AskResult = { query, mode: hits.length ? "lexical" : "empty", hits };
   if (hits.length) {
     const federated = fused.federated.length ? fused.federated : [...new Set(hits.map((h) => h.scope!))];
     result.scopes = { federated, alsoMatched };
   } else {
-    result.note = `no matching nodes across ${wg.loaded.length} workspace repo(s) — try different words, or \`graft build\` at a child`;
+    result.note = `no matching nodes across ${wg.loaded.length} workspace repo(s) — try different words`;
   }
   if (note) result.note = result.note ? `${result.note}\n${note}` : note;
   return result;
@@ -569,11 +550,11 @@ export function federateAsk(
  * In-degree stays each child's own — it comes from that child's graph. */
 export function federateGrep(
   root: string,
-  override: string | undefined,
+  scope: WorkspaceScope,
   pattern: string,
   opts: { ignoreCase?: boolean; fixed?: boolean } = {},
-): { result: GrepResult; coverage: string } {
-  const wg = loadWorkspaceGraphs(root, override);
+): { result: GrepResult; notes: string } {
+  const wg = loadForQuery(root, scope);
   const groups: GrepGroup[] = [];
   let filesSearched = 0;
   let totalHits = 0;
@@ -585,6 +566,7 @@ export function federateGrep(
     const r = grepGraph(graph, join(root, child), pattern, {
       ignoreCase: opts.ignoreCase,
       fixed: opts.fixed,
+      in: scope.inner,
     });
     filesSearched += r.filesSearched;
     totalHits += r.totalHits;
@@ -606,39 +588,57 @@ export function federateGrep(
   groups.sort((a, b) => b.inDegree - a.inDegree || a.path.localeCompare(b.path));
   const saved: Savings | undefined = savedChars > 0 ? { files: savedFiles, baselineChars: savedChars } : undefined;
   const result: GrepResult = { pattern, filesSearched, totalHits, groups, truncated, saved };
-  return { result, coverage: coverageNote(wg) };
+  return { result, notes: wg.notes };
 }
 
-/** One `graft map` section per child (each child's own map, budget split evenly
- * across the loaded children), joined under `<child>/` headers. */
+/** Each chosen repo's own map, with the directory budget split evenly. */
 export function federateMap(
   root: string,
-  override: string | undefined,
+  scope: WorkspaceScope,
   opts: { maxDirs?: number } = {},
-): string {
-  const wg = loadWorkspaceGraphs(root, override);
-  const perChild = opts.maxDirs !== undefined && wg.loaded.length > 0
-    ? Math.max(1, Math.floor(opts.maxDirs / wg.loaded.length))
-    : undefined;
+): { maps: { repo: string; map: RepoMap }[]; notes: string } {
+  const wg = loadForQuery(root, scope);
+  const maxDirs = opts.maxDirs !== undefined ? Math.max(1, Math.floor(opts.maxDirs / wg.loaded.length)) : undefined;
+  return {
+    maps: wg.loaded.map(({ child, graph }) => ({ repo: child, map: buildRepoMap(graph, { maxDirs, in: scope.inner }) })),
+    notes: wg.notes,
+  };
+}
 
-  const sections = wg.loaded.map(({ child, graph }) => {
-    const map = buildRepoMap(graph, perChild !== undefined ? { maxDirs: perChild } : {});
-    return `## ${child}/\n${formatRepoMap(map).trimEnd()}`;
-  });
-  const head = `workspace map — ${wg.loaded.length} repo(s)`;
-  const parts = [head, "", sections.join("\n\n")];
-  const cov = coverageNote(wg);
-  if (cov) parts.push("", cov);
-  return parts.join("\n") + "\n";
+export function formatWorkspaceMap({ maps, notes }: ReturnType<typeof federateMap>): string {
+  const sections = maps.map(({ repo, map }) => `## ${repo}/\n${formatRepoMap(map).trimEnd()}`);
+  const parts = [`workspace map — ${maps.length} repo(s)`, ...sections];
+  if (notes) parts.push(notes);
+  return parts.join("\n\n") + "\n";
+}
+
+/** Signatures of one file. `file` may be relative to the workspace, relative to the
+ * chosen repo, or a bare name to look for in every chosen repo. */
+export function federateSkeleton(root: string, scope: WorkspaceScope, file: string): SkeletonResult {
+  const wg = loadForQuery(root, scope);
+  const wanted = workspaceRelative(root, file);
+  const found: { child: string; r: SkeletonResult }[] = [];
+  for (const { child } of wg.loaded) {
+    const inside = wanted.startsWith(`${child}/`) ? wanted.slice(child.length + 1) : wanted;
+    const under = scope.inner && !inside.startsWith(`${scope.inner}/`) ? [`${scope.inner}/${inside}`, inside] : [inside];
+    const results = under.map((f) => skeleton(join(root, child), f));
+    const r = results.find((x) => x.entries.length > 0) ?? results.find((x) => x.ambiguous);
+    if (r) found.push({ child, r });
+  }
+  const paths = found.flatMap(({ child, r }) => (r.ambiguous ?? [r.file]).map((f) => `${child}/${f}`));
+  const withNotes = (note: string): string => (wg.notes ? `${note}\n${wg.notes}` : note);
+  if (paths.length > 1) return { file, entries: [], ambiguous: paths, note: withNotes(`ambiguous — matches: ${paths.sort().join(", ")}`) };
+  if (found.length === 0) return { file, entries: [], note: withNotes("no definitions indexed for this file") };
+  return { ...found[0].r, file: paths[0] };
 }
 
 /** Per-child drift status. `ok` is false when any BUILT child is stale — an
  * unbuilt child is surfaced (coverage), never a failure. */
 export async function federateCheck(
   root: string,
-  override?: string,
+  scope: WorkspaceScope,
 ): Promise<{ text: string; ok: boolean }> {
-  const wg = loadWorkspaceGraphs(root, override);
+  const wg = loadWorkspaceGraphs(root, scope.chosen);
   const lines = [`workspace check — ${wg.loaded.length + wg.missing.length} repo(s)`, ""];
   let ok = true;
   for (const { child } of wg.loaded) {
@@ -656,55 +656,62 @@ export async function federateCheck(
     }
   }
   for (const child of wg.missing) lines.push(`${child}/: not built (run graft build)`);
-  const cov = coverageNote(wg);
-  if (cov) lines.push("", cov);
+  const notes = scopeNotes([], scope.skipped);
+  if (notes) lines.push("", notes);
   return { text: lines.join("\n") + "\n", ok };
 }
 
-/** Resolve a symbol across every child, grouped per child. Reuses the shared
- * traverse-cli formatters so each block reads exactly like `graft callers`. */
+/** One repo's matches for a symbol, with their edges. */
+export interface RepoCallers {
+  repo: string;
+  graph: GraphV1;
+  results: { symbol: NodeV1; hits: EdgeHit[] }[];
+}
+
+/** Resolve a symbol in every chosen repo. Empty `repos` means no repo has it. */
 export function federateCallers(
   root: string,
-  override: string | undefined,
+  scope: WorkspaceScope,
   symbol: string,
-  opts: { direction?: Direction; depth?: number; in?: string } = {},
-): { text: string; found: boolean } {
-  const wg = loadWorkspaceGraphs(root, override);
-  const direction: Direction = opts.direction ?? "in";
-  const depth = opts.depth && opts.depth >= 1 ? Math.floor(opts.depth) : 1;
-  const showDepth = depth > 1;
-
-  const blocks: string[] = [];
-  let found = false;
+  opts: { direction?: Direction; depth?: number } = {},
+): { repos: RepoCallers[]; notes: string } {
+  const wg = loadForQuery(root, scope);
+  const repos: RepoCallers[] = [];
   for (const { child, graph } of wg.loaded) {
-    const matches = resolveSymbol(graph, symbol, opts.in ? { in: opts.in } : {});
+    const matches = resolveSymbol(graph, symbol, scope.inner ? { in: scope.inner } : {});
     if (matches.length === 0) continue;
-    found = true;
-    const results = matches.map((m) => ({ symbol: m, hits: edgeWalk(graph, m, direction, depth) }));
-    const lines = [`## ${child}/`];
+    const results = matches.map((m) => ({ symbol: m, hits: edgeWalk(graph, m, opts.direction ?? "in", opts.depth ?? 1) }));
+    repos.push({ repo: child, graph, results });
+  }
+  return { repos, notes: wg.notes };
+}
+
+/** Grouped per repo. Reuses the shared traverse-cli formatters so each block reads
+ * exactly like `graft callers`. */
+export function formatWorkspaceCallers(
+  symbol: string,
+  { repos, notes }: ReturnType<typeof federateCallers>,
+  opts: { direction?: Direction; depth?: number } = {},
+): string {
+  const direction = opts.direction ?? "in";
+  const parts = repos.map(({ repo, graph, results }) => {
+    const lines = [`## ${repo}/`];
     for (const { symbol: sym, hits } of results) {
       lines.push(headerOf(sym));
-      if (hits.length === 0) lines.push(looseNoteFor(direction, sym.name, matches.length));
-      else for (const h of hits) lines.push(hitLine(direction, h, showDepth));
+      if (hits.length === 0) lines.push(looseNoteFor(direction, sym.name, results.length));
+      else for (const h of hits) lines.push(hitLine(direction, h, (opts.depth ?? 1) > 1));
     }
-    const body = lines.join("\n");
-    blocks.push(withSavings(body, callersSavings(graph, results)));
-  }
-
-  const cov = coverageNote(wg);
-  if (!found) {
-    const base = `no symbol "${symbol}" in any of the ${wg.loaded.length} workspace repo(s) — check spelling or run graft build`;
-    return { text: cov ? `${base}\n${cov}` : base, found: false };
-  }
-  let text = blocks.join("\n\n");
-  if (cov) text += `\n\n${cov}`;
-  return { text, found: true };
+    return withSavings(lines.join("\n"), callersSavings(graph, results));
+  });
+  if (repos.length === 0) parts.push(`no symbol "${symbol}" in the repos searched — check the spelling`);
+  if (notes) parts.push(notes);
+  return parts.join("\n\n");
 }
 
 /**
  * Split a parent into a workspace: build each git child (via the supplied
  * `buildChild` callback, so this stays free of any engine/LLM dependency),
- * then REPLACE the parent's `graft/` with just `workspace.json`. `onStart`
+ * then write the marker, replacing an old combined graph if there is one. `onStart`
  * fires once — before any child is built — carrying whether this build is a
  * mega-graph migration, so the caller can print the one-time split warning
  * first, exactly as the spec requires.
@@ -754,8 +761,8 @@ export async function splitWorkspace(
   const migrated = hasMegaGraph(root, override);
   onStart?.({ children, migrated });
   for (const child of children) await buildChild(join(root, child), child);
-  clearParentGraft(root, override); // drop the mega-graph/.cache/cards…
-  writeWorkspace(root, { version: 1, children, ...(filter?.length ? { only: filter } : {}) }, override); // …leaving ONLY workspace.json
+  if (migrated) clearMegaGraph(root, override);
+  writeWorkspace(root, filter, override);
   return { children, migrated };
 }
 
