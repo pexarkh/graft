@@ -55,7 +55,7 @@ import {
 } from "../ask/file-selection.js";
 import { fuseScopes, STRONG_FLOOR, HIGH_FLOOR, type ScopedDoc } from "../ask/fuse.js";
 import { grepGraph, type GrepGroup, type GrepResult } from "../search/grep.js";
-import { formatGrepResult, zeroHitNote } from "../search/grep-cli.js";
+import { withUnindexed } from "../search/unindexed.js";
 import { withSavings, type Savings } from "../context/savings.js";
 
 /** The marker written to `<workspace>/graft/workspace.json`. */
@@ -587,7 +587,14 @@ export function federateGrep(
 
   groups.sort((a, b) => b.inDegree - a.inDegree || a.path.localeCompare(b.path));
   const saved: Savings | undefined = savedChars > 0 ? { files: savedFiles, baselineChars: savedChars } : undefined;
-  const result: GrepResult = { pattern, filesSearched, totalHits, groups, truncated, saved };
+  const result = withUnindexed(
+    { pattern, filesSearched, totalHits, groups, truncated, saved },
+    wg.loaded.map(({ child, graph }) => {
+      const dir = join(root, child);
+      return { root: dir, graph, contextDir: contextDirFor(dir), label: `${child}/` };
+    }),
+    { ...opts, in: scope.inner },
+  );
   return { result, notes: wg.notes };
 }
 
@@ -765,5 +772,3 @@ export async function splitWorkspace(
   writeWorkspace(root, filter, override);
   return { children, migrated };
 }
-
-export { formatGrepResult, zeroHitNote };

@@ -223,12 +223,11 @@ test('graft_find_all round-trips a hit on the built fixture, grouped by enclosin
   assert.match(r.text, /src\/math\.ts/);
 });
 
-test('graft_find_all: no hits is a soft (non-error) result with the loud fallback note', async () => {
+test('graft_find_all: no hits is a soft (non-error) result that says how much was searched', async () => {
   const d = builtRepo();
   const r = await callTool(d, 'graft_find_all', { pattern: 'noSuchPatternAnywhere' });
   assert.equal(r.isError, false);
-  assert.match(r.text, /no hits for "noSuchPatternAnywhere"/);
-  assert.match(r.text, /retry graft grep/);
+  assert.equal(r.text, 'no matches in 1 indexed and 0 other files\n');
 });
 
 test('graft_find_all: missing pattern and unbuilt repo are soft errors', async () => {

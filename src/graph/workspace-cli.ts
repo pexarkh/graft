@@ -14,6 +14,7 @@ import type { EngineConfig } from "../ai/providers.js";
 import { addUsage, emptyUsage, formatUsage, formatUsageByModel, mergeUsageByModel, type UsageTotals } from "../ai/llm/types.js";
 import { formatAsk, formatSkeleton } from "../ask/ask.js";
 import type { Direction } from "./traverse.js";
+import { formatGrep, hasMatches } from "../search/grep-cli.js";
 import { matchesJson } from "./traverse-cli.js";
 import type { WorkspaceScope } from "./workspace-scope.js";
 import {
@@ -23,12 +24,10 @@ import {
   federateGrep,
   federateMap,
   federateSkeleton,
-  formatGrepResult,
   formatWorkspaceCallers,
   formatWorkspaceMap,
   migrationNote,
   splitWorkspace,
-  zeroHitNote,
 } from "./workspace.js";
 
 export interface WorkspaceBuildOptions {
@@ -149,8 +148,7 @@ export function runWorkspaceGrep(
   run(() => {
     const { result, notes } = federateGrep(root, scope, pattern, opts);
     if (opts.json) return json(result);
-    if (result.totalHits === 0) console.error(zeroHitNote(result));
-    else process.stdout.write(formatGrepResult(result));
+    (hasMatches(result) ? process.stdout : process.stderr).write(formatGrep(result));
     if (notes) console.error(notes);
   });
 }

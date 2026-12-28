@@ -3,7 +3,7 @@
  *
  * Kept out of cli.ts (argument wiring only) and out of grep.ts (pure core,
  * unit-testable against hand-built fixture graphs without touching a real
- * repo root) — same split as traverse.ts/traverse-cli.ts. `formatGrepResult`
+ * repo root) — same split as traverse.ts/traverse-cli.ts. `formatGrep`
  * is exported so `graft_find_all` in `src/mcp/tools.ts` renders the identical
  * report, rather than re-implementing it.
  */
@@ -12,6 +12,7 @@ import { contextDirFor } from "../context/node-file.js";
 import { withSavings } from "../context/savings.js";
 import { loadGraphCached } from "../graph/load.js";
 import { grepGraph, type GrepGroup, type GrepResult } from "./grep.js";
+import { withUnindexed, type UnindexedResult } from "./unindexed.js";
 
 export interface GrepCliOptions {
   ignoreCase?: boolean;
@@ -62,27 +63,42 @@ export function formatGrepResult(result: GrepResult): string {
   return withSavings(out, result.saved);
 }
 
-/** Loud, actionable zero-hit note (never a bare empty result) — printed to
- * stderr; the caller still exits 0, since "no hits in the indexed graph" is
- * not an error, just a reason to fall back to a real grep.
- *
- * Truncation is never silent, even on the zero-hit path: if some indexed
- * files couldn't be read (`truncated.files > 0`), that's called out too —
- * otherwise a zero-hit result on a stale graph or wrong root reads as "no
- * matches" when really some files were never searched at all. */
-export function zeroHitNote(result: GrepResult): string {
-  const base = `no hits for "${result.pattern}" in ${result.filesSearched} indexed files. The pattern may be too specific — retry graft grep with a bare symbol name or short substring (drop the receiver, full signature, and regex anchors). All indexed code was searched; use raw grep -rn only for genuinely unindexed files (docs, configs, brand-new files)`;
+/** The second pass's matches, under a heading that says they are not from the index. */
+function formatUnindexed(pattern: string, u: UnindexedResult): string {
+  const lines = [
+    `"${pattern}": no match in the index`,
+    "not indexed by graft, plain text matches:",
+    ...(u.truncatedHits > 0 ? [`(truncated: ${u.truncatedHits} more beyond the cap — narrow with --in or refine the pattern)`] : []),
+  ];
+  for (const f of u.files) lines.push("", f.path, ...f.hits.map((h) => `  L${h.line}: ${h.text}`));
+  return lines.join("\n") + "\n";
+}
+
+/** Neither pass found anything. Files that couldn't be read are called out:
+ * otherwise a stale graph or a wrong root reads as "no matches". */
+export function noMatchNote(result: GrepResult): string {
   const { files } = result.truncated;
-  if (files === 0) return base;
-  return `${base} — note: ${files} indexed file${files === 1 ? "" : "s"} could not be read (stale graph? run graft build)`;
+  const base = `no matches in ${result.filesSearched} indexed and ${result.unindexed?.filesSearched ?? 0} other files`;
+  return files === 0 ? base : `${base} (${files} indexed file${files === 1 ? "" : "s"} could not be read)`;
+}
+
+/** Did either pass find something? */
+export function hasMatches(result: GrepResult): boolean {
+  return result.totalHits > 0 || (result.unindexed?.totalHits ?? 0) > 0;
+}
+
+/** The whole answer to a search, whichever pass it came from. */
+export function formatGrep(result: GrepResult): string {
+  if (result.totalHits > 0) return formatGrepResult(result);
+  return hasMatches(result) ? formatUnindexed(result.pattern, result.unindexed!) : `${noMatchNote(result)}\n`;
 }
 
 /**
  * Resolve the graph at `dir` (respecting `--dir`), run `grepGraph`, and print
  * either the human report or `--json`. Exits the process (code 1) when
  * there's no graph at all or the pattern fails to compile as a regex — both
- * are caller-facing mistakes, not recoverable states. Zero hits is NOT an
- * error: it prints a loud note to stderr and exits 0.
+ * are caller-facing mistakes, not recoverable states. No match is NOT an
+ * error: it prints a note to stderr and exits 0.
  */
 export function runGrepCommand(pattern: string, dir: string, opts: GrepCliOptions): void {
   const root = resolve(dir);
@@ -95,7 +111,7 @@ export function runGrepCommand(pattern: string, dir: string, opts: GrepCliOption
 
   let result: GrepResult;
   try {
-    result = grepGraph(graph, root, pattern, { ignoreCase: opts.ignoreCase, fixed: opts.fixed, in: opts.in });
+    result = withUnindexed(grepGraph(graph, root, pattern, opts), [{ root, graph, contextDir }], opts);
   } catch (err) {
     // `new RegExp` throws SyntaxError; anything else (an unindexed `--in` prefix)
     // is a different mistake and must not be reported as a bad pattern.
@@ -110,10 +126,5 @@ export function runGrepCommand(pattern: string, dir: string, opts: GrepCliOption
     return;
   }
 
-  if (result.totalHits === 0) {
-    console.error(zeroHitNote(result));
-    return;
-  }
-
-  process.stdout.write(formatGrepResult(result));
+  (hasMatches(result) ? process.stdout : process.stderr).write(formatGrep(result));
 }

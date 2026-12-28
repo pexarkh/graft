@@ -9,6 +9,7 @@
  * human text and wires the CLI command; `mcp/tools.ts` renders the same
  * shape for the `graft_find_all` tool.
  */
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { GraphV1, NodeV1 } from "../graph/types.js";
 import { WALK_RELATIONS } from "../graph/relations.js";
@@ -16,6 +17,7 @@ import { assertPrefixIndexed, pathUnderPrefix } from "../graph/scopes.js";
 import { normalizePathPrefix } from "../util/paths.js";
 import { savingsFor, type Savings } from "../context/savings.js";
 import { readSourceFile } from "../util/source.js";
+import type { UnindexedResult } from "./unindexed.js";
 
 export interface GrepHit {
   line: number;
@@ -61,6 +63,9 @@ export interface GrepResult {
   /** Tokens-saved baseline: the files that had hits, read whole. Undefined
    * when there were no hits or the graph predates file sizing. */
   saved?: Savings;
+  /** Plain text matches from files outside the index. Present only when the index
+   * had no match, so the second pass ran. */
+  unindexed?: UnindexedResult;
 }
 
 export interface GrepOptions {
@@ -75,7 +80,7 @@ export interface GrepOptions {
   maxHits?: number;
 }
 
-const DEFAULT_MAX_HITS = 300;
+export const DEFAULT_MAX_HITS = 300;
 const MAX_HIT_TEXT = 160;
 const SPAN_RE = /^L(\d+)-L(\d+)$/;
 
@@ -87,6 +92,16 @@ function spanBounds(span: string): { start: number; end: number } | null {
   const m = SPAN_RE.exec(span);
   if (!m) return null;
   return { start: Number(m[1]), end: Number(m[2]) };
+}
+
+/** The one regex both passes of a search use. Throws SyntaxError on a bad pattern. */
+export function compilePattern(pattern: string, opts: Pick<GrepOptions, "fixed" | "ignoreCase">): RegExp {
+  return new RegExp(opts.fixed ? escapeRegExp(pattern) : pattern, opts.ignoreCase ? "i" : "");
+}
+
+/** A line as reported: trimmed and capped. */
+export function hitText(line: string): string {
+  return line.trim().slice(0, MAX_HIT_TEXT);
 }
 
 interface SymbolSpan {
@@ -139,15 +154,15 @@ function toSymbolRef(n: NodeV1): GrepSymbolRef {
 
 export function grepGraph(graph: GraphV1, repoRoot: string, pattern: string, opts: GrepOptions = {}): GrepResult {
   const maxHits = opts.maxHits ?? DEFAULT_MAX_HITS;
-  const source = opts.fixed ? escapeRegExp(pattern) : pattern;
-  const regex = new RegExp(source, opts.ignoreCase ? "i" : "");
+  const regex = compilePattern(pattern, opts);
 
   const inDegree = computeInDegree(graph);
   // Same segment-aware prefix rule as `ask --in` / `callers --in`, and the same
   // loud failure when it matches nothing — `--in` used to mean a bare substring
   // here and a path prefix there, so `--in src` also swept up `lib/mysrc/`.
   const inPrefix = opts.in ? normalizePathPrefix(opts.in) : undefined;
-  if (inPrefix) assertPrefixIndexed(graph, inPrefix);
+  // A folder that exists but holds nothing indexed is a job for the second pass.
+  if (inPrefix && (inPrefix.startsWith("..") || !existsSync(join(repoRoot, inPrefix)))) assertPrefixIndexed(graph, inPrefix);
   const fileNodes = graph.nodes.filter(
     (n) => n.kind === "file" && (inPrefix === undefined || pathUnderPrefix(n.path, inPrefix)),
   );
@@ -197,8 +212,7 @@ export function grepGraph(graph: GraphV1, repoRoot: string, pattern: string, opt
         };
         groups.set(key, group);
       }
-      const trimmed = raw.trim();
-      group.hits.push({ line: lineNo, text: trimmed.length > MAX_HIT_TEXT ? trimmed.slice(0, MAX_HIT_TEXT) : trimmed });
+      group.hits.push({ line: lineNo, text: hitText(raw) });
     }
   }
 

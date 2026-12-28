@@ -167,7 +167,7 @@ program
   .option(
     "--include-dir <name>",
     "override SKIP_DIRS for this repo's walks — repeatable (e.g. --include-dir build --include-dir tools); " +
-      "persisted, so a later build (and the hooks/refresh path) include it without the flag; dot-dirs are never overridable",
+      "persisted, so a later build (and a query's refresh) include it without the flag; dot-dirs are never overridable",
     (val: string, prev: string[]) => [...prev, val],
     [] as string[],
   )
@@ -175,7 +175,7 @@ program
     "--only-dir <path>",
     "only index files under this repo-relative path — repeatable; the wiring walk and the --deep " +
       "concept pass both honor it. Recorded in the graph fingerprint so a later build " +
-      "(and the hooks/refresh path) walks the same set; everything outside the list is skipped. " +
+      "(and a query's refresh) walks the same set; everything outside the list is skipped. " +
       "At a multi-repo workspace root: build only the child repos at or under these prefixes " +
       "(persisted in graft/workspace.json)",
     (val: string, prev: string[]) => [...prev, val],
@@ -526,12 +526,12 @@ program
 program
   .command("callers")
   .description(
-    "Who calls/references a symbol ($0, no LLM). --direction out gives callees (what it calls); --depth N (or all) walks transitively for full blast radius",
+    "Who calls/references a symbol ($0, no LLM). --direction out gives callees (what it calls); --depth N (or all) follows the chain further",
   )
   .argument("<symbol>", "bare name, qualified (Class.method), or package-qualified (pkg.Fn)")
   .argument(...DIR_ARG)
   .option("--direction <in|out>", 'edge direction: "in" = callers (default), "out" = callees')
-  .option("-d, --depth <n>", 'walk transitively up to N hops for blast radius, or "all" for the full connected closure (default 1)')
+  .option("-d, --depth <n>", 'follow up to N steps, or "all" for everything connected (default 1)')
   .option("--in <path>", "in a workspace: the repo, worktree or folder to search; in a repo: a path to narrow to")
   .option("--json", "output as JSON")
   .option(...NO_REFRESH_FLAG)
@@ -552,7 +552,7 @@ program
 
 program
   .command("grep")
-  .description("Regex search over indexed files, hits grouped by enclosing symbol and ranked by coupling ($0, no LLM)")
+  .description("Regex search over indexed code, grouped by enclosing symbol; if nothing matches, over the repo's other files as plain text")
   .argument("<pattern>", "regex pattern (or literal string with --fixed)")
   .argument(...DIR_ARG)
   .option("-i, --ignore-case", "case-insensitive match")
