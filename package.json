@@ -1,7 +1,8 @@
 {
-  "name": "@nanonets/graft",
+  "name": "graft-local",
   "version": "0.21.1",
-  "description": "Build a repo's context graph as a folder of linked markdown files: a local, regenerable cache that every query keeps in sync with your code.",
+  "private": true,
+  "description": "Builds a graph of a code repository so that coding agents can search it.",
   "keywords": [
     "ai",
     "agents",
@@ -12,17 +13,6 @@
     "graft"
   ],
   "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/trailhq/Graft.git"
-  },
-  "homepage": "https://github.com/trailhq/Graft#readme",
-  "bugs": {
-    "url": "https://github.com/trailhq/Graft/issues"
-  },
-  "publishConfig": {
-    "access": "public"
-  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -48,8 +38,7 @@
     "dev": "tsc -p tsconfig.json --watch",
     "cli": "tsx src/cli.ts",
     "test": "node scripts/run-tests.mjs",
-    "prepare": "npm run build",
-    "prepublishOnly": "npm run build"
+    "prepare": "npm run build"
   },
   "engines": {
     "node": ">=20"

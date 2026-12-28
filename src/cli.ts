@@ -392,12 +392,13 @@ program
   .option("--no-graph-rank", "rank by lexical relevance only, without the graph-connectivity re-rank (ablation/eval)")
   .option(...NO_REFRESH_FLAG)
   .action(async (query: string, dirArg: string | undefined, opts: { limit: string; source?: boolean; full?: boolean; in?: string; json?: boolean; refresh?: boolean; graphRank?: boolean }) => {
-    const { root: dir, contextDir, scope } = await prepare(dirArg, opts);
+    const { root: dir, scope } = await prepare(dirArg, opts);
     if (scope) {
       runWorkspaceAsk(dir, scope, query, { ...opts, limit: Number(opts.limit) });
       return;
     }
-    if (!loadGraphCached(contextDirFor(dir, contextDir))) {
+    // The engine also honors GRAFT_DIR, so look where it will.
+    if (!loadGraphCached(contextDirFor(dir, resolveConfig(cliConfig()).contextDir))) {
       console.error("✗ no graph — run graft build first");
       process.exit(1);
     }

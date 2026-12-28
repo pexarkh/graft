@@ -2,6 +2,7 @@
  * The MCP tools, as pure functions over the existing engine.
  * `callTool` never throws — hosts get soft errors as isError content.
  */
+import { resolveConfig } from '../ai/providers.js';
 import { Graft } from '../engine.js';
 import { formatAsk, skeleton, formatSkeleton } from '../ask/ask.js';
 import { formatCheckReport } from '../context/check.js';
@@ -270,7 +271,8 @@ async function callSingleTool(
     case 'graft_find_code': {
       const query = str(args, 'query');
       if (!query) return { text: 'graft_find_code requires a query', isError: true };
-      if (!w) return { text: NO_GRAPH, isError: true };
+      // The engine also honors GRAFT_DIR, so look where it will.
+      if (!loadGraphCached(contextDirFor(root, resolveConfig({ contextDir: dirOverride }).contextDir))) return { text: NO_GRAPH, isError: true };
       const r = engine.ask(root, query, { limit: positive(args, 'limit') ?? 5, source: true, full: args.full === true, in: inPath });
       return { text: formatAsk(r), isError: false };
     }

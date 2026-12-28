@@ -5,10 +5,7 @@
 # as a lookup when it reads history (`%aN`/`%aE`, `git shortlog`, `git blame`).
 #
 # Every canonical address here is the person's GitHub noreply address, which is
-# what makes them mentionable: `graft blast` reads a handle out of that form and
-# refuses to guess one from anything else, so without a line here a contributor
-# who commits under a personal or work address is printed as plain text a PR
-# author has to tag by hand.
+# what makes them mentionable.
 #
 # Each mapping below was resolved by GitHub itself (the commits API reports the
 # account it links an authoring email to) rather than matched on name.

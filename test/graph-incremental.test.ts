@@ -380,9 +380,8 @@ test("two grafts on one repo keep separate memos instead of evicting each other"
   assert.ok(basename(mine).includes(extractorStamp()!), `stamp missing from ${basename(mine)}`);
   assert.ok(basename(fingerprintPath(outOf(d))).includes(extractorStamp()!), "same for the probe sidecar");
 
-  // Stand in for the other install — `graft init` wires the MCP server as
-  // `npx -y @nanonets/graft` while the hooks run the locally installed dist, so two
-  // different versions on one repo is the DEFAULT setup, not an exotic one. With a
+  // Stand in for another version working on the same repo, such as an MCP server
+  // started before a rebuild. With a
   // single shared filename they took turns rejecting each other's entries and
   // cold-re-parsing the whole repo on every call.
   const theirs = join(cache, "extract.0000000000000000.json");

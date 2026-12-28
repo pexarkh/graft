@@ -1,18 +1,5 @@
-# Security Policy
+# Security
 
-## Supported Versions
+This is a private fork. Only the current state of its main branch is supported.
 
-Graft is pre-1.0 and ships continuously from `main`. Security fixes are made against
-the latest published npm release (`@nanonets/graft`); older versions are not
-separately patched.
-
-## Reporting a Vulnerability
-
-Please do not open a public GitHub issue for security vulnerabilities.
-
-Report vulnerabilities privately via
-[GitHub Security Advisories](https://github.com/NanoNets/Graft/security/advisories/new),
-or email shrish@nanonets.com.
-
-We'll acknowledge your report within 3 business days and aim to ship a fix or
-mitigation within 30 days, depending on severity.
+Report a vulnerability privately to the owner of this repository, not in a public issue. Please don't report problems in this fork to the original Graft project.

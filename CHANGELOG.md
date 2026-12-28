@@ -1,5 +1,57 @@
 # Changelog
 
+This fork starts at 1.0.0. The entries below 1.0.0 are the original project's.
+
+## 1.0.0
+
+Graft now writes only when you run `init`, `build` or `uninstall`, and only in the
+directory you name. To move from 0.21, follow
+[docs/cleanup-checklist.md](docs/cleanup-checklist.md).
+
+### Changed
+
+- **`graft init` needs `--agents`**, with one or more of `claude`, `codex`, `gemini` and
+  `antigravity`. It writes only inside the directory, never builds, and never removes
+  another agent's files. In a workspace it sets up the workspace folder only. The MCP
+  server entry is always `graft mcp`. The agent id `agents` is now `codex`.
+- **`graft uninstall`** removes everything any earlier version wrote, one hook command at
+  a time, so your own hooks stay. It always cleans `.gitignore` and `.ignore`, also with
+  `--keep-cache`.
+- **Workspaces** are scanned at search time. A search from the workspace folder covers main
+  checkouts, and `--in` limits it to one repo, worktree or folder. Only the repos searched
+  are updated and loaded.
+- **An unbuilt repo or worktree** is reported as not built. A search never creates a graph.
+- **`graft grep`** also searches files outside the index when the index has no match, and
+  labels those results.
+- **`graft stats`** reads Claude Code's transcripts.
+- **Claude Code permissions** cover the commands that only read, not all of graft.
+- The instructions for agents say what graft does not index.
+
+### Added
+
+- `graft status [--json]`.
+- `graft stats --session <id>` and `graft stats --repo [dir]`.
+- `--in` for `skeleton`, `map` and `check`, and `in` for the matching MCP tools.
+- `scripts/verify-clean.mjs`, which reports leftovers of an old setup.
+
+### Removed
+
+- All hooks and the status line, for every agent.
+- Everything graft did unasked: writing to the home directory, refreshing its own setup,
+  checking npm for updates, editing `.gitignore` and `.ignore`, and asking the agent to
+  report savings.
+- Commands: `trail` and its subcommands, `claude-md`, `blast`, `viz`, `telemetry`, `upgrade`.
+- Agents: `adal`, `cursor`, `grok`, `hermes`, `copilot`, `kiro`, `windsurf`, and the
+  `opencode.json` entry.
+- Flags of `init`: `--no-build`, `--no-global`, `--no-agents`, `--all-agents`,
+  `--list-agents`, `--no-hooks`, `--no-statusline`, `--yes`, `--trail`, `--verbose`.
+- Flags of `build`: `--no-gitignore`, `--no-ignore`.
+- Environment variables: `GRAFT_NO_GITIGNORE`, `GRAFT_NO_IGNORE`, `GRAFT_NO_STATUSLINE`,
+  `GRAFT_MCP_NPX`, `GRAFT_NO_BROWSER`, `GRAFT_TRAIL_AUTOPUSH`, `GRAFT_BRAIN_ID`,
+  `GRAFT_BRAIN_TOKEN`, `GRAFT_BRAIN_URL`, and those of the GitHub App. `DO_NOT_TRACK` has
+  no effect any more, because nothing is tracked.
+- The GitHub App, telemetry, and the npm package. The package is now `graft-local`, private.
+
 ## 0.19.0
 
 ### Added

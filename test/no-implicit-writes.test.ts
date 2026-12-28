@@ -68,3 +68,15 @@ test('`graft version` prints the local version only', () => {
   const r = graft(home, home, ['version']);
   assert.match(r.stdout, /^graft \d+\.\d+\.\d+\n$/);
 });
+
+test('`graft ask` looks for the graph where GRAFT_DIR made `graft build` put it', () => {
+  const home = fresh('graft-home-');
+  const repo = fresh('graft-repo-');
+  const elsewhere = join(fresh('graft-dir-'), 'g');
+  writeFileSync(join(repo, 'math.ts'), 'export function add(a: number, b: number) { return a + b; }\n');
+  for (const args of [['build'], ['ask', 'add']]) {
+    const r = spawnSync(process.execPath, ['--import', TSX, CLI, ...args], { cwd: repo, env: { ...cleanEnv(home), GRAFT_DIR: elsewhere }, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    if (args[0] === 'ask') assert.match(r.stdout, /math\.ts/);
+  }
+});

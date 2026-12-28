@@ -1,18 +1,13 @@
 /**
- * Graft — public API.
- *
- * The graph is a folder of linked markdown files (`.context/`) committed to the
- * repo. Build it from code, then check it stays in sync.
+ * Graft's API, for use from code.
  *
  * @example
  * ```ts
- * import { Graft } from "@nanonets/graft";
+ * import { Graft } from "graft-local";
  *
  * const engine = new Graft();
- * await engine.init(".");             // writes .context/*.md + manifest.json
- *
- * const result = engine.check(".");   // { ok: boolean, ...drift }
- * if (!result.ok) process.exitCode = 1;
+ * await engine.graph(".");                      // writes graft/
+ * const result = engine.ask(".", "how does auth work");
  * ```
  */
 export { Graft, CODE_EXTENSIONS } from "./engine.js";
